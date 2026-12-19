@@ -37,6 +37,7 @@ those at the end.
 | `bionic\renderer-patch\` | The Local-tab patch for Bionic's model picker, as a verifying patcher plus the 36-byte diff. The 8.5 MB bundle is not shipped. | `%USERPROFILE%\.lmstudio\renderer-patch\` (copied, never applied by the installer) |
 | `atlas\` | The desktop's knowledge cards (architecture, data map, kit, Basalt, models, session notes) | `%USERPROFILE%\.lmstudio\atlas\` |
 | `bench\` | The benchmark harness (`basalt_bench.py` measures any running OpenAI-compatible server) and `results.jsonl`, the raw desktop results | `%USERPROFILE%\.lmstudio\bench\` |
+| `low-range-ai-pc\` | What PC all this was tuned on (RTX 5080 16 GB, 64 GB RAM: a low-range AI PC) and `model-settings.html`, one page with every tuned model's settings and measured tok/s | Nowhere: open the page in a browser |
 | `tools\` | `opti-loader.exe` (desktop background-app killer: copied only, **not** started or registered, its rules are desktop specific, see `config.desktop-reference.txt`); `good-enough\` (MCP review server, goes to `mod-sources\good-enough\`) | `%USERPROFILE%\.lmstudio\tools\`, `...\.claude\mod-sources\good-enough\` |
 | `reference\` | Desktop copies to **read, not install**: `external-api-models.json` (the Basalt "Qwen 4 Optimal-B" entry; API keys scrubbed), `model-data.json` (pins, engine overrides), `backend-preferences-v2.json`, `ng-mcp.json` (MCP servers: absolute desktop paths, scrubbed) | nowhere |
 

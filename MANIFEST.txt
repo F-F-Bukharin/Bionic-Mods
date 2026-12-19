@@ -161,6 +161,8 @@ d1b2a544c3d84405047d9ec50d7b48392e4a76d6cdcaa41b3fe290ebb265a4aa         23211  
 95d563589e72287609959d0d6de7930d5b5aa6a07fba701ba0761a7c3d427168          1108  kit/tools/gen-logos.py
 08890cd642adab4f200da660028c1e75cbdd856c25b4034750f3b502453532ec          1834  kit/tools/gen-skills-list.ps1
 75309066b0ef89f952e1260eb8588f9a0e9969197b694651addbcb5122555802          9457  LAPTOP-TUNING.md
+6d50bf75475647f40a4fcfa00426018f448130231a3332e0738da81b86e6a89f         16140  low-range-ai-pc/model-settings.html
+de7fad6c1e9d6511eaea390395fd35393a91c1e8f1186320108a04f7dcb7494f          1801  low-range-ai-pc/README.md
 dafcf26d69f182b5e1cd7b1afc8c34c904496ace10cba4726ce77180cbcb0c6a         21328  presets/apply-preset.ps1
 ec62e05be7cc9f4237990c4e98431822208a62a0d3ceb73f60a17292889a44cd         27429  presets/desktop-rtx5080-16gb.json
 ec897365782b9fcd214ece1869ed5acf7b5f5aab775c4140aae8e856a2e098b6         10528  presets/laptop-rtx5070ti-12gb.json
