@@ -1,0 +1,71 @@
+{
+  "servers": [
+    {
+      "id": "632241d9-2086-4f07-b178-843bd1ae4b35",
+      "name": "aseprite",
+      "description": "Pixel art in Aseprite: draw, review (Claude or you), export sprites.",
+      "enabled": true,
+      "hideFromAgentUnlessMentioned": true,
+      "connection": {
+        "type": "stdio",
+        "command": "C:\\Users\\Huntress\\.claude\\mod-sources\\aseprite-mcp\\aseprite-mcp-main\\.venv\\Scripts\\python.exe",
+        "args": [
+          "C:\\Users\\Huntress\\.claude\\mod-sources\\aseprite-mcp\\qwen_lite.py"
+        ],
+        "env": {
+          "ASEPRITE_PATH": "D:\\SteamLibrary\\steamapps\\common\\Aseprite\\Aseprite.exe",
+          "ASEPRITE_WORKDIR": "C:\\Users\\Huntress\\OneDrive\\Documents\\Qwen Sprites",
+          "ASEPRITE_REVIEWER": "auto",
+          "MAX_REVIEWS": "3"
+        }
+      }
+    },
+    {
+      "id": "b7e3c1a4-5f2d-4e8a-9c61-2d0f7a3e9b15",
+      "name": "good-enough",
+      "description": "Review before saying done: Claude judges fixes, diagnoses and drafts (or asks you).",
+      "enabled": true,
+      "hideFromAgentUnlessMentioned": false,
+      "connection": {
+        "type": "stdio",
+        "command": "C:\\Users\\Huntress\\.claude\\mod-sources\\aseprite-mcp\\aseprite-mcp-main\\.venv\\Scripts\\python.exe",
+        "args": [
+          "C:\\Users\\Huntress\\.claude\\mod-sources\\good-enough\\server_lite.py"
+        ],
+        "env": {
+          "REVIEWER": "auto"
+        }
+      }
+    },
+    {
+      "id": "4fb917bd-e044-471d-b40f-e7dfab952919",
+      "name": "kit",
+      "description": "Files, web, PowerShell, PC status, math and notes.",
+      "enabled": true,
+      "hideFromAgentUnlessMentioned": false,
+      "connection": {
+        "type": "stdio",
+        "command": "C:\\Users\\Huntress\\.claude\\mod-sources\\qwen-kit\\bin\\kit.exe",
+        "args": [
+          "--run"
+        ],
+        "env": {}
+      }
+    },
+    {
+      "id": "6079e874-b641-4f12-8624-cc63628a9716",
+      "name": "godot",
+      "description": "Godot game engine: create projects, check scripts, run them and read errors (coding and basic game making).",
+      "enabled": true,
+      "hideFromAgentUnlessMentioned": true,
+      "connection": {
+        "type": "stdio",
+        "command": "C:\\Users\\Huntress\\.claude\\mod-sources\\qwen-kit\\bin\\kit.exe",
+        "args": [
+          "--godot"
+        ],
+        "env": {}
+      }
+    }
+  ]
+}

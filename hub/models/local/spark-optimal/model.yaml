@@ -1,0 +1,70 @@
+# Spark Optimal: SC117's abliterated FIT QUALITY-3G Q5_K_M of Spark X2.6 4B (dense, arch spark2_5, 3.0 GB).
+# Tuned 2026-12-18 by benchmark (atlas\models-and-loading.md): whole model on the RTX 5080 (auto-fit off),
+# CUDA 13 engine (engineOverride in .internal\model-data.json), q8_0 KV with a 256k shared context (6/6 recall
+# at 32k/64k/120k, same speed as f16 deep into long tasks, half the VRAM; f16 is ~6-9% faster on short replies), 4 slots on one shared KV pool
+# (644 tok/s combined at 4, about 168 each; 192 alone). The DSpark drafter (drafters\) gave +20% for one
+# chat but -9% at 4 at once, so it is off.
+model: local/spark-optimal
+base:
+  - key: sc117/spark-x2.6-4b-abliterated-fit-gguf/spark-x2.6-4b-abliterated-fit-quality-3g-q5_k_m.gguf
+    sources:
+      - type: huggingface
+        user: SC117
+        repo: Spark-X2.6-4B-abliterated-FIT-GGUF
+metadataOverrides:
+  domain: llm
+  architectures:
+    - spark2_5
+  compatibilityTypes:
+    - gguf
+  paramsStrings:
+    - 4B
+  minMemoryUsageBytes: 3500000000
+  contextLengths:
+    - 1048576
+  vision: false
+  reasoning: true
+  trainedForToolUse: true
+config:
+  load:
+    fields:
+      - key: llm.load.llama.autoFit
+        value: false
+      - key: llm.load.contextLength
+        value: 393216
+      - key: llm.load.llama.acceleration.offloadRatio
+        value: 1
+      - key: llm.load.numParallelSessions
+        value: 12
+      - key: llm.load.offloadKVCacheToGpu
+        value: true
+      - key: llm.load.llama.flashAttention
+        value: true
+      - key: llm.load.llama.kCacheQuantizationType
+        value: {"checked":true,"value":"q8_0"}
+      - key: llm.load.llama.vCacheQuantizationType
+        value: {"checked":true,"value":"q8_0"}
+      - key: llm.load.llama.tryMmap
+        value: true
+      - key: llm.load.llama.evalBatchSize
+        value: 2048
+      - key: llm.load.llama.physicalBatchSize
+        value: 512
+      - key: llm.load.llama.cpuThreadPoolSize
+        value: 6
+  operation:
+    fields:
+      - key: llm.prediction.temperature
+        value: 1
+      - key: llm.prediction.topKSampling
+        value: 0
+      - key: llm.prediction.topPSampling
+        value: {"checked":true,"value":0.95}
+      - key: llm.prediction.minPSampling
+        value: {"checked":true,"value":0}
+      - key: llm.prediction.repeatPenalty
+        value: {"checked":true,"value":1.02}
+      - key: llm.prediction.llama.presencePenalty
+        value: {"checked":true,"value":0.05}
+      - key: llm.prediction.reasoning.budgetTokens
+        value: {"checked":true,"value":8192}

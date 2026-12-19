@@ -1,0 +1,68 @@
+# GPT4chan Meme: mradermacher's IQ4_XS of GPT4chan 24B, a base model trained on 4chan (no chat template, no tool
+# training: a meme "specimen", not an agent). Tuned 2026-12-18: whole model on the RTX 5080 at its full trained
+# context (32k): about 40 tok/s (52 at 16k; auto-fit at 32k was 31). Picked over the 8B (117 tok/s, since deleted) because its jokes
+# land more often. Unfiltered: it reproduces the forum's slurs. Not pinned.
+model: local/gpt4chan-meme
+base:
+  - key: mradermacher/gpt4chan-24b-i1-gguf/gpt4chan-24b.i1-iq4_xs.gguf
+    sources:
+      - type: huggingface
+        user: mradermacher
+        repo: GPT4chan-24B-i1-GGUF
+metadataOverrides:
+  domain: llm
+  architectures:
+    - llama
+  compatibilityTypes:
+    - gguf
+  paramsStrings:
+    - 24B
+  minMemoryUsageBytes: 13500000000
+  contextLengths:
+    - 32768
+  vision: false
+  reasoning: false
+  trainedForToolUse: false
+config:
+  load:
+    fields:
+      - key: llm.load.llama.autoFit
+        value: false
+      - key: llm.load.contextLength
+        value: 32768
+      - key: llm.load.llama.acceleration.offloadRatio
+        value: 1
+      - key: llm.load.numParallelSessions
+        value: 1
+      - key: llm.load.offloadKVCacheToGpu
+        value: true
+      - key: llm.load.llama.flashAttention
+        value: true
+      - key: llm.load.llama.kCacheQuantizationType
+        value: {"checked":true,"value":"q8_0"}
+      - key: llm.load.llama.vCacheQuantizationType
+        value: {"checked":true,"value":"q8_0"}
+      - key: llm.load.llama.tryMmap
+        value: true
+      - key: llm.load.llama.evalBatchSize
+        value: 2048
+      - key: llm.load.llama.physicalBatchSize
+        value: 512
+      - key: llm.load.llama.cpuThreadPoolSize
+        value: 6
+  operation:
+    fields:
+      - key: llm.prediction.systemPrompt
+        value: "Act like 4chan, behave like whatever the mood fits"
+      - key: llm.prediction.temperature
+        value: 0.9
+      - key: llm.prediction.topKSampling
+        value: 0
+      - key: llm.prediction.topPSampling
+        value: {"checked":true,"value":0.95}
+      - key: llm.prediction.minPSampling
+        value: {"checked":true,"value":0.02}
+      - key: llm.prediction.repeatPenalty
+        value: {"checked":true,"value":1.05}
+      - key: llm.prediction.llama.presencePenalty
+        value: {"checked":true,"value":0.05}

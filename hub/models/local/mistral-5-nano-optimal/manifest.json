@@ -1,0 +1,22 @@
+{
+  "type": "model",
+  "owner": "local",
+  "name": "mistral-5-nano-optimal",
+  "dependencies": [
+    {
+      "type": "model",
+      "purpose": "baseModel",
+      "modelKeys": [
+        "detectivevoke/mistral-5-nano-concise-gguf"
+      ],
+      "sources": [
+        {
+          "type": "huggingface",
+          "user": "detectivevoke",
+          "repo": "Mistral-5-Nano-Concise-GGUF"
+        }
+      ]
+    }
+  ],
+  "revision": 1
+}

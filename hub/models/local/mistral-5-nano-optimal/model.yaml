@@ -1,0 +1,76 @@
+# Mistral 5 Nano Optimal: detectivevoke's Concise v2 Q3_K of mistralai/NemoChonk-Nano-95B-A7B-Preview (preview
+# release; re-tune when the full release or a newer engine lands). Tuned 2026-12-18 by benchmark (see
+# atlas\models-and-loading.md): auto-fit with the routed experts in RAM, a 6 GiB GPU expert cache (8 GiB was no
+# better, 10 GiB collapsed to 11 tok/s), 10 threads (12 and 16 were slower), 3 slots on one shared KV pool
+# (combined 71 tok/s at 3 streams, 70 at 4). Sampling is Mistral's card (temp 1.0, top_p 1.0, min_p 0.005) plus
+# tiny anti-loop penalties. The file's built-in MTP head is ignored by engine 2.87.1.
+model: local/mistral-5-nano-optimal
+base:
+  - key: detectivevoke/mistral-5-nano-concise-gguf
+    sources:
+      - type: huggingface
+        user: detectivevoke
+        repo: Mistral-5-Nano-Concise-GGUF
+metadataOverrides:
+  domain: llm
+  architectures:
+    - nemochonk
+  compatibilityTypes:
+    - gguf
+  paramsStrings:
+    - 95B
+  minMemoryUsageBytes: 46000000000
+  contextLengths:
+    - 1048576
+  vision: false
+  reasoning: true
+  trainedForToolUse: true
+config:
+  load:
+    fields:
+      - key: llm.load.llama.autoFit
+        value: true
+      - key: llm.load.contextLength
+        value: 65536
+      - key: llm.load.llama.acceleration.offloadRatio
+        value: 1
+      - key: llm.load.numParallelSessions
+        value: 3
+      - key: llm.load.offloadKVCacheToGpu
+        value: true
+      - key: llm.load.llama.flashAttention
+        value: true
+      - key: llm.load.llama.kCacheQuantizationType
+        value: {"checked":true,"value":"q8_0"}
+      - key: llm.load.llama.vCacheQuantizationType
+        value: {"checked":true,"value":"q8_0"}
+      - key: llm.load.llama.tryMmap
+        value: true
+      - key: llm.load.llama.keepModelInMemory
+        value: false
+      - key: llm.load.llama.evalBatchSize
+        value: 2048
+      - key: llm.load.llama.physicalBatchSize
+        value: 512
+      - key: llm.load.llama.cpuThreadPoolSize
+        value: 10
+      - key: llm.load.moeCacheMiB
+        value: 6144
+      - key: llm.load.numCpuExpertLayersRatio
+        value: 0
+  operation:
+    fields:
+      - key: llm.prediction.temperature
+        value: 1
+      - key: llm.prediction.topKSampling
+        value: 0
+      - key: llm.prediction.topPSampling
+        value: {"checked":true,"value":1}
+      - key: llm.prediction.minPSampling
+        value: {"checked":true,"value":0.005}
+      - key: llm.prediction.repeatPenalty
+        value: {"checked":true,"value":1.02}
+      - key: llm.prediction.llama.presencePenalty
+        value: {"checked":true,"value":0.05}
+      - key: llm.prediction.reasoning.budgetTokens
+        value: {"checked":true,"value":8192}

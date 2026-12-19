@@ -1,0 +1,82 @@
+{
+  "I understand that using external API models will send my data to the ": "",
+  "configured services, that those services' privacy policies apply, and": "",
+  "that this usage is not covered by LM Studio Bionic's Zero Data       ": "",
+  "Retention (ZDR) policy. I also understand that this feature is       ": "",
+  "experimental and may be changed or removed at any time without       ": "",
+  "notice.                                                              ": "",
+  "                                                                     ": "",
+  "CONSENT": true,
+  "---------------------------------------------------------------------": "",
+  "models": {
+    "Qwen 4 Optimal-B": {
+      "enabled": true,
+      "comments": "Basalt v0.9.0 on 127.0.0.1:8080 (start-basalt.ps1). Off switch: enabled false. Unload Bionic's local model first: both need the GPU. Keep maxContextLength = Basalt --max-context minus maxOutputTokens (262144 - 32768 = 229376): Basalt refuses prompt+max_tokens > context and Bionic compacts only at 93.75% of maxContextLength.",
+      "apiStyle": "chatCompletions",
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "apiKey": null,
+      "model": "Qwen4-35B-A3B-abliterated-NVFP4.basalt",
+      "maxContextLength": 229376,
+      "maxOutputTokens": 32768,
+      "vision": false,
+      "reasoningLevels": [
+        "off",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
+    },
+    "Example: Qwen3.8-27B via llama.cpp": {
+      "enabled": false,
+      "comments": "Example external API model setup",
+      "apiStyle": "chatCompletions",
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "apiKey": null,
+      "model": "Qwen3.8-27B",
+      "maxContextLength": 131072,
+      "maxOutputTokens": 32768,
+      "vision": false,
+      "reasoningLevels": [
+        "low",
+        "medium",
+        "xhigh"
+      ]
+    },
+    "Example: GPT-6.1 Sol via OpenAI": {
+      "enabled": false,
+      "comments": "Example external API model setup",
+      "apiStyle": "responses",
+      "replayPlaintextReasoning": false,
+      "baseUrl": "https://api.openai.com/v1",
+      "apiKey": "",
+      "model": "gpt-6.1-sol",
+      "maxContextLength": 1050000,
+      "maxOutputTokens": 128000,
+      "vision": true,
+      "reasoningLevels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
+    },
+    "Example: Claude Opus 5.5 via Anthropic": {
+      "enabled": false,
+      "comments": "Example external API model setup",
+      "apiStyle": "messages",
+      "replayUnsignedThinking": false,
+      "baseUrl": "https://api.anthropic.com/v1",
+      "apiKey": "",
+      "model": "claude-opus-5-5",
+      "maxContextLength": 1000000,
+      "maxOutputTokens": 128000,
+      "vision": true,
+      "reasoningLevels": [
+        "low",
+        "medium",
+        "high"
+      ]
+    }
+  }
+}

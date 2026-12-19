@@ -1,0 +1,17 @@
+{
+  "preset": "",
+  "operation": {
+    "fields": [
+      {
+        "key": "llm.prediction.reasoning.budgetTokens",
+        "value": {
+          "checked": true,
+          "value": 16000
+        }
+      }
+    ]
+  },
+  "load": {
+    "fields": []
+  }
+}

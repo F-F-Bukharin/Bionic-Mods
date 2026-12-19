@@ -1,0 +1,22 @@
+{
+  "type": "model",
+  "owner": "local",
+  "name": "nanbeige-optimal",
+  "dependencies": [
+    {
+      "type": "model",
+      "purpose": "baseModel",
+      "modelKeys": [
+        "onemunanoyo/nanbeige4.3-3b-abliterated-gguf/nanbeige4.3-abliterated-q6_k_xl.gguf"
+      ],
+      "sources": [
+        {
+          "type": "huggingface",
+          "user": "onemunanoyo",
+          "repo": "Nanbeige4.3-3B-Abliterated-GGUF"
+        }
+      ]
+    }
+  ],
+  "revision": 1
+}

@@ -1,0 +1,217 @@
+{
+  "schema": 1,
+  "name": "laptop-rtx5070ti-12gb",
+  "status": "UNTESTED ESTIMATE - derived from the desktop-measured preset and the memory budget; nothing here has been run on the laptop yet",
+  "comment": "Laptop: RTX 5070 Ti Laptop 12 GB VRAM, 32 GB RAM, Windows (Linux later maybe). Models marked apply:false do not fit and are skipped unless apply-preset.ps1 is run with -IncludeNonFitting. Re-measure with the bench\\ harness and edit this file; every number is a starting point. To rehearse the 12 GB card on the 16 GB desktop, serve Basalt with --vram-reserve-mib 4500.",
+  "hardware": { "gpu": "NVIDIA GeForce RTX 5070 Ti Laptop 12 GB", "cpu": "(laptop CPU)", "ram_gb": 32 },
+  "models": {
+    "mistral-5-nano-optimal": {
+      "fits": false,
+      "apply": false,
+      "note": "Does NOT fit: the Q3_K file is ~46 GB and its routed experts live in RAM; 32 GB RAM + 12 GB VRAM leaves nothing for Windows. Skip it on this laptop. The values below are the least-bad guess if you try anyway (-IncludeNonFitting): expect paging and single digit tok/s.",
+      "engine": { "name": "llama.cpp-win-x86_64-nvidia-cuda-avx2", "version": "2.87.1" },
+      "load": {
+        "autoFit": true,
+        "contextLength": 16384,
+        "offloadRatio": 1,
+        "numParallelSessions": 1,
+        "offloadKVCacheToGpu": true,
+        "flashAttention": true,
+        "kCacheQuantizationType": "q8_0",
+        "vCacheQuantizationType": "q8_0",
+        "tryMmap": true,
+        "keepModelInMemory": false,
+        "evalBatchSize": 2048,
+        "physicalBatchSize": 512,
+        "cpuThreadPoolSize": 8,
+        "moeCacheMiB": 4096,
+        "numCpuExpertLayersRatio": 0
+      },
+      "sampling": {
+        "temperature": 1,
+        "topK": 0,
+        "topP": 1,
+        "minP": 0.005,
+        "repeatPenalty": 1.02,
+        "presencePenalty": 0.05,
+        "reasoningBudgetTokens": 8192
+      },
+      "concrete": [
+        "detectivevoke\\Mistral-5-Nano-Concise-GGUF\\Mistral-5-Nano-Concise-v2-Q3_K-00001-of-00002.gguf.json"
+      ]
+    },
+    "qwen-4-optimal": {
+      "fits": false,
+      "apply": false,
+      "note": "Marginal, not recommended: the IQ3_XXS GGUF is ~15.5 GB + vision + KV; with 12 GB VRAM most experts spill to RAM and 4 slots at 128k will not fit comfortably next to Windows. On this laptop use the Basalt pack instead (basalt section). Estimated values if you still want the llama.cpp entry: 64k context, 2 slots.",
+      "engine": { "name": "llama.cpp-win-x86_64-nvidia-cuda-avx2", "version": "2.89.0" },
+      "load": {
+        "autoFit": true,
+        "contextLength": 65536,
+        "autoFitMinContextLength": 65536,
+        "numParallelSessions": 2,
+        "useUnifiedKvCache": true,
+        "offloadKVCacheToGpu": true,
+        "flashAttention": true,
+        "kCacheQuantizationType": "q8_0",
+        "vCacheQuantizationType": "q8_0",
+        "tryMmap": true,
+        "evalBatchSize": 2048,
+        "physicalBatchSize": 512,
+        "cpuThreadPoolSize": 8
+      },
+      "load_raw": {
+        "llm.load.llama.speculativeDecoding.draftMtp": false,
+        "llm.load.llama.speculativeDecoding.draftSimple": false,
+        "llm.load.llama.speculativeDecoding.draftDflashSidecar": false,
+        "llm.load.llama.speculativeDecoding.draftDsparkSidecar": false,
+        "llm.load.llama.speculativeDecoding.draftMtpSidecar": false,
+        "llm.load.llama.speculativeDecoding.draftModel": "",
+        "llm.load.llama.speculativeDecoding.draftMaxTokens": 2,
+        "llm.load.llama.speculativeDecoding.draftMinTokens": 0,
+        "llm.load.llama.speculativeDecoding.draftMinContinueProbability": 0
+      },
+      "sampling": {
+        "temperature": 1,
+        "topK": 20,
+        "topP": 0.95,
+        "minP": 0.01,
+        "repeatPenalty": 1,
+        "presencePenalty": 0,
+        "reasoningBudgetTokens": 32768
+      },
+      "concrete": [
+        "SC117\\Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF\\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf.json"
+      ]
+    },
+    "spark-optimal": {
+      "fits": true,
+      "apply": true,
+      "note": "ESTIMATE. The 3 GB model fits fully in 12 GB; the KV is the budget. 8 slots on one shared 128k pool at q8_0 (the desktop runs 12 slots on 384k). If nvidia-smi shows spare VRAM after loading, raise contextLength to 262144 (the 256k option).",
+      "engine": { "name": "llama.cpp-win-x86_64-nvidia-cuda13-avx2", "version": "2.89.0" },
+      "load": {
+        "autoFit": false,
+        "contextLength": 131072,
+        "offloadRatio": 1,
+        "numParallelSessions": 8,
+        "offloadKVCacheToGpu": true,
+        "flashAttention": true,
+        "kCacheQuantizationType": "q8_0",
+        "vCacheQuantizationType": "q8_0",
+        "tryMmap": true,
+        "evalBatchSize": 2048,
+        "physicalBatchSize": 512,
+        "cpuThreadPoolSize": 6
+      },
+      "sampling": {
+        "temperature": 1,
+        "topK": 0,
+        "topP": 0.95,
+        "minP": 0,
+        "repeatPenalty": 1.02,
+        "presencePenalty": 0.05,
+        "reasoningBudgetTokens": 8192
+      },
+      "concrete": []
+    },
+    "nanbeige-optimal": {
+      "fits": true,
+      "apply": true,
+      "note": "ESTIMATE. 3B Q6_K_XL (~3 GB) fits fully; the desktop values are kept (92k context, 1 slot).",
+      "engine": null,
+      "load": {
+        "autoFit": false,
+        "contextLength": 92160,
+        "offloadRatio": 1,
+        "numParallelSessions": 1,
+        "offloadKVCacheToGpu": true,
+        "flashAttention": true,
+        "kCacheQuantizationType": "q8_0",
+        "vCacheQuantizationType": "q8_0",
+        "tryMmap": true,
+        "keepModelInMemory": false,
+        "evalBatchSize": 2048,
+        "physicalBatchSize": 512,
+        "cpuThreadPoolSize": 6
+      },
+      "sampling": {
+        "temperature": 0.6,
+        "topK": 20,
+        "topP": 0.95,
+        "minP": 0,
+        "repeatPenalty": 1,
+        "presencePenalty": 0,
+        "reasoningBudgetTokens": 32768
+      },
+      "concrete": [
+        "onemunanoyo\\Nanbeige4.3-3B-Abliterated-GGUF\\Nanbeige4.3-Abliterated-Q6_K_XL.gguf.json",
+        "Nanbeige\\Nanbeige4.3-3B-GGUF\\Nanbeige4.3-3B-Q6_K.gguf.json"
+      ]
+    },
+    "gpt4chan-meme": {
+      "fits": true,
+      "apply": true,
+      "note": "ESTIMATE. GPT4chan 24B IQ4_XS is ~13 GB: it does not fit 12 GB VRAM whole, so auto-fit spills a few layers to RAM and the context is cut to 16k (use 8192 if it is still slow). Desktop: ~40 tok/s whole-GPU at 32k; expect roughly a third of that here (guess).",
+      "engine": null,
+      "load": {
+        "autoFit": true,
+        "contextLength": 16384,
+        "offloadRatio": 1,
+        "numParallelSessions": 1,
+        "offloadKVCacheToGpu": true,
+        "flashAttention": true,
+        "kCacheQuantizationType": "q8_0",
+        "vCacheQuantizationType": "q8_0",
+        "tryMmap": true,
+        "evalBatchSize": 2048,
+        "physicalBatchSize": 512,
+        "cpuThreadPoolSize": 8
+      },
+      "sampling": {
+        "temperature": 0.9,
+        "topK": 0,
+        "topP": 0.95,
+        "minP": 0.02,
+        "repeatPenalty": 1.05,
+        "presencePenalty": 0.05
+      },
+      "concrete": [
+        "mradermacher\\GPT4chan-24B-i1-GGUF\\GPT4chan-24B.i1-IQ4_XS.gguf.json"
+      ]
+    }
+  },
+  "basalt": {
+    "engine_release": "v0.9.0 (windows-x64, CUDA 13.0.2, min driver 580)",
+    "model_pack": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated.basalt (27.9 GiB / 29.99 GB, raghualgt/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-Basalt on Hugging Face; SHA-256 99aab867907b4c5de44379e5889889e05c422881235f152a55afebac7f2c737e). The desktop's 34 GB NVFP4 pack does not fit 32 GB RAM.",
+    "model_path_relative": "basalt\\models\\laptop\\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated.basalt",
+    "serve_flags": "--max-context 131072 --max-running 6 --kv nvfp4 --ple-io direct",
+    "sampling_flags": "--temperature 1 --top-k 20 --top-p 0.95 --min-p 0.01 --presence-penalty 0 --repetition-penalty 1",
+    "spec": "not passed: Basalt's default drafter (--spec 8 on Qwen4). It also ships inside the pack (blk.40 MTP head).",
+    "kv_fallback": "int8",
+    "kv_fallback_flags": "--max-context 131072 --max-running 6 --kv int8 --ple-io direct",
+    "ple_io_note": "--ple-io direct is mandatory on 32 GB: --ple-io ram pins the 10.7 GiB n-gram table and exits at start with 'RAM ran out loading'.",
+    "if_vram_is_tight": "Add --vram-reserve-mib 1024 (default on Windows is 700), then --kv-resident 20480 (keeps only 20,480 KV cells in VRAM, the rest in pinned RAM), then lower --max-running (4) and --max-context (98304). The pack author ran 400k context on a 16 GB RTX 5080 Laptop with --kv int8 --kv-resident 20480 --ple-io direct at 180 tok/s (one stream, Basalt v0.7.0). 12 GB cannot keep all 10,240 expert slots (11.3 GiB) resident, so expect lower speed.",
+    "kv_note": "nvfp4 KV recall passed 6/6 at 32k, 128k and 257k on the desktop's NVFP4 pack (same KV code); it has not been run on this laptop pack. Fall back to kv_fallback_flags if long-context answers degrade.",
+    "external_api_model": { "entry": "Qwen 4 Optimal-B", "maxContextLength": 98304, "maxOutputTokens": 32768, "why": "= --max-context 131072 minus maxOutputTokens 32768" }
+  },
+  "gate_env": {
+    "KIT_BASALT_SLOTS": "6",
+    "KIT_BASALT_CONTEXT": "131072",
+    "KIT_BASALT_SPEC": "",
+    "KIT_BASALT_IDLE_MIN": "10",
+    "KIT_BASALT_MODEL": "%USERPROFILE%\\.lmstudio\\basalt\\models\\laptop\\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated.basalt"
+  },
+  "gate_env_optional": {
+    "KIT_BASALT_ARGS": "--kv nvfp4 --ple-io direct"
+  },
+  "gate_env_note": "kit --basalt (src\\gate.rs) compiles in --kv int8 --ple-io ram and appends KIT_BASALT_ARGS after them. On this laptop --ple-io ram exits at start, so the gate needs KIT_BASALT_ARGS=\"--kv nvfp4 --ple-io direct\" AND Basalt must take the last of a repeated flag (unverified), or gate.rs must be changed to read basalt\\preset-flags.txt. Until that is checked, start Basalt with start-basalt-laptop.ps1 (it uses preset-flags.txt exactly) and leave the gate off.",
+  "estimates": {
+    "untested": true,
+    "unit": "combined tokens/s, rough guesses",
+    "basalt_iq3_pack_1_stream": "100-170 (the pack author saw 180 on a 16 GB 5080 Laptop at --max-running 1; 12 GB holds fewer experts)",
+    "basalt_iq3_pack_6_agents": "300-500",
+    "spark_optimal_8_agents": "350-500 (desktop: 686 at 16 agents)",
+    "gpt4chan_meme_single": "10-20 (desktop: ~40)",
+    "basis": "scaled from the desktop-measured preset by memory bandwidth and VRAM; replace with measurements from bench\\"
+  }
+}

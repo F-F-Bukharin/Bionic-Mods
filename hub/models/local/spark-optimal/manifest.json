@@ -1,0 +1,22 @@
+{
+  "type": "model",
+  "owner": "local",
+  "name": "spark-optimal",
+  "dependencies": [
+    {
+      "type": "model",
+      "purpose": "baseModel",
+      "modelKeys": [
+        "sc117/spark-x2.6-4b-abliterated-fit-gguf/spark-x2.6-4b-abliterated-fit-quality-3g-q5_k_m.gguf"
+      ],
+      "sources": [
+        {
+          "type": "huggingface",
+          "user": "SC117",
+          "repo": "Spark-X2.6-4B-abliterated-FIT-GGUF"
+        }
+      ]
+    }
+  ],
+  "revision": 1
+}

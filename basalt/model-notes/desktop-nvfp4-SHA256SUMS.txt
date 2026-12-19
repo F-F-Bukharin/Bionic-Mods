@@ -1,0 +1,9 @@
+# MXFP8 validation boundary: end-to-end Basalt runtime validation pending / 未做端到端实机验证; see README validation scope before use.
+# MXFP8 artifact size: 61871688510 bytes; patch size: 7458197892 bytes.
+75c5399dafda59944137ffc470882b0e9fb006957697ee32deadefb84ed36edf  Qwen4-35B-A3B-abliterated-NVFP4.basalt
+078a0d4f92a8ce5a27e58619e7cb610040eb81e37497cf293e5c7925c02e6f81  delta/basalt-p3-delta.bin
+2d048401a8de1d7495a04a9b660a1cdf65c0a536b6818af7c360b0a47d80497b  delta/apply_basalt_delta.py
+8f00fbcc521191eda84cbffe8721c75075beae6c6ca10d3f93e173bf2817d562  mtp_patch/basalt-mtp-20261207.bin
+0cac0214a33c47fc47879657c82defe180d428a93114f0de0acc22478013916f  mtp_patch/apply_mtp_patch.py
+ac795d3369c02868debb9969e3c1c7559305f97b1bd5d7fd23c9096339d99e7f  Qwen4-35B-A3B-abliterated-MXFP8.basalt
+8bc57f272206097eca9e479ebc56f62071ba312a95c3b30676178d67aade4dfa  delta/basalt-p3-mxfp8-delta.bin

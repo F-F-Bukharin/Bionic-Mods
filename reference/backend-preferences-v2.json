@@ -1,0 +1,10 @@
+{
+  "formatDefaults": {
+    "gguf": "llama.cpp-win-x86_64-nvidia-cuda12-avx2",
+    "pte": "executorch-asr-win-x86_64-nvidia-cuda128-avx2"
+  },
+  "versions": {
+    "llama.cpp-win-x86_64-nvidia-cuda12-avx2": "2.89.0",
+    "executorch-asr-win-x86_64-nvidia-cuda128-avx2": "0.0.8"
+  }
+}

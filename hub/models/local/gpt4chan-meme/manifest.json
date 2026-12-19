@@ -1,0 +1,22 @@
+{
+  "type": "model",
+  "owner": "local",
+  "name": "gpt4chan-meme",
+  "dependencies": [
+    {
+      "type": "model",
+      "purpose": "baseModel",
+      "modelKeys": [
+        "mradermacher/gpt4chan-24b-i1-gguf/gpt4chan-24b.i1-iq4_xs.gguf"
+      ],
+      "sources": [
+        {
+          "type": "huggingface",
+          "user": "mradermacher",
+          "repo": "GPT4chan-24B-i1-GGUF"
+        }
+      ]
+    }
+  ],
+  "revision": 1
+}

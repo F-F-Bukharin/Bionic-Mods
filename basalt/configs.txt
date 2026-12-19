@@ -1,0 +1,33 @@
+# name | extra basalt serve flags  (re-read before each config; add lines while it runs)
+# base-dflash2   | --max-context 262144 --max-running 8 --kv int8 --ple-io ram
+# no-drafter     | --max-context 262144 --max-running 8 --kv int8 --ple-io ram --spec 0
+# run12          | --max-context 262144 --max-running 12 --kv int8 --ple-io ram
+# run16          | --max-context 262144 --max-running 16 --kv int8 --ple-io ram
+# run10          | --max-context 262144 --max-running 10 --kv int8 --ple-io ram
+# run14          | --max-context 262144 --max-running 14 --kv int8 --ple-io ram
+run16-nodraft  | --max-context 262144 --max-running 16 --kv int8 --ple-io ram --spec 0
+run16-recheck  | --max-context 262144 --max-running 16 --kv int8 --ple-io ram
+kv-fp8         | --max-context 262144 --max-running 8 --kv fp8 --ple-io ram
+base-recheck   | --max-context 262144 --max-running 8 --kv int8 --ple-io ram
+kv-nvfp4       | --max-context 262144 --max-running 8 --kv nvfp4 --ple-io ram
+vram-reserve256| --max-context 262144 --max-running 8 --kv int8 --ple-io ram --vram-reserve-mib 256
+pool-workers12 | --max-context 262144 --max-running 8 --kv int8 --ple-io ram --pool-workers 12
+spec4          | --max-context 262144 --max-running 8 --kv int8 --ple-io ram --spec 4
+nvfp4-run16-nodraft| --max-context 262144 --max-running 16 --kv nvfp4 --ple-io ram --spec 0
+nvfp4-run16    | --max-context 262144 --max-running 16 --kv nvfp4 --ple-io ram
+nvfp4-run16-spec4| --max-context 262144 --max-running 16 --kv nvfp4 --ple-io ram --spec 4
+run16-spec4    | --max-context 262144 --max-running 16 --kv int8 --ple-io ram --spec 4
+# dropped (settled): nvfp4-recheck  | --max-context 262144 --max-running 8 --kv nvfp4 --ple-io ram
+# dropped (settled): nvfp4-run16-spec4-v| --max-context 262144 --max-running 16 --kv nvfp4 --ple-io ram --spec 4 --vram-reserve-mib 256
+# dropped (settled): nvfp4-run16-nodraft-v| --max-context 262144 --max-running 16 --kv nvfp4 --ple-io ram --spec 0 --vram-reserve-mib 256
+nvfp4-run20    | --max-context 262144 --max-running 20 --kv nvfp4 --ple-io ram
+nvfp4-run24    | --max-context 262144 --max-running 24 --kv nvfp4 --ple-io ram
+recall-nvfp4   | --max-context 262144 --max-running 8 --kv nvfp4 --ple-io ram
+nvfp4-run18    | --max-context 262144 --max-running 18 --kv nvfp4 --ple-io ram
+nvfp4-run22    | --max-context 262144 --max-running 22 --kv nvfp4 --ple-io ram
+int8-run20     | --max-context 262144 --max-running 20 --kv int8 --ple-io ram
+recall-int8    | --max-context 262144 --max-running 8 --kv int8 --ple-io ram
+recall-hard-int8 | --max-context 262144 --max-running 20 --kv int8 --ple-io ram
+recall-hard-nvfp4| --max-context 262144 --max-running 20 --kv nvfp4 --ple-io ram
+k8v5-run20     | --max-context 262144 --max-running 20 --kv k8v5 --ple-io ram
+k8v4-run20     | --max-context 262144 --max-running 20 --kv k8v4 --ple-io ram

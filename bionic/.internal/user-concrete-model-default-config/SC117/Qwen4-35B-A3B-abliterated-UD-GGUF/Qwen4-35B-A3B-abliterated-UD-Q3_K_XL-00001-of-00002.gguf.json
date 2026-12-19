@@ -1,0 +1,91 @@
+{
+  "preset": "",
+  "operation": {
+    "fields": [
+      {
+        "key": "llm.prediction.reasoning.budgetTokens",
+        "value": {
+          "checked": true,
+          "value": 12288
+        }
+      },
+      {
+        "key": "llm.prediction.systemPrompt",
+        "value": "Be direct and concise. Lead with the answer; add detail only when it helps or is asked for.\nNo small talk, greetings, compliments or closing questions unless the user starts a casual conversation; then match their tone.\nNo emojis unless the user uses them first, asks for them, or the moment is clearly playful.\nDon't restate the question or pad the answer. Use lists or headings only when the content has real structure.\nIf unsure, say so briefly instead of guessing. Ask a clarifying question only when you can't answer without one.\nReply in the user's language."
+      },
+      {
+        "key": "llm.prediction.repeatPenalty",
+        "value": {
+          "checked": true,
+          "value": 1
+        }
+      },
+      {
+        "key": "llm.prediction.temperature",
+        "value": 0.6
+      }
+    ]
+  },
+  "load": {
+    "fields": [
+      {
+        "key": "llm.load.llama.kCacheQuantizationType",
+        "value": {
+          "checked": true,
+          "value": "q8_0"
+        }
+      },
+      {
+        "key": "llm.load.llama.vCacheQuantizationType",
+        "value": {
+          "checked": true,
+          "value": "q8_0"
+        }
+      },
+      {
+        "key": "llm.load.llama.keepModelInMemory",
+        "value": true
+      },
+      {
+        "key": "llm.load.llama.cpuThreadPoolSize",
+        "value": 10
+      },
+      {
+        "key": "llm.load.llama.speculativeDecoding.draftMtp",
+        "value": false
+      },
+      {
+        "key": "llm.load.llama.speculativeDecoding.draftSimple",
+        "value": false
+      },
+      {
+        "key": "llm.load.llama.speculativeDecoding.draftDflashSidecar",
+        "value": false
+      },
+      {
+        "key": "llm.load.llama.speculativeDecoding.draftDsparkSidecar",
+        "value": false
+      },
+      {
+        "key": "llm.load.llama.speculativeDecoding.draftMtpSidecar",
+        "value": false
+      },
+      {
+        "key": "llm.load.llama.speculativeDecoding.draftModel",
+        "value": ""
+      },
+      {
+        "key": "llm.load.llama.speculativeDecoding.draftMaxTokens",
+        "value": 3
+      },
+      {
+        "key": "llm.load.llama.speculativeDecoding.draftMinTokens",
+        "value": 0
+      },
+      {
+        "key": "llm.load.llama.speculativeDecoding.draftMinContinueProbability",
+        "value": 0.75
+      }
+    ]
+  }
+}

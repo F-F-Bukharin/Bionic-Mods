@@ -1,0 +1,17 @@
+[package]
+name = "kit"
+version = "0.1.0"
+edition = "2024"
+description = "An MCP server of everyday tools for a local model (Qwen in Bionic): files, web, shell, PC status, math, notes."
+publish = false
+
+# No dependencies: JSON by hand (src/json.rs), the web through Windows' own curl.exe, the
+# shell through powershell.exe, and a few kernel32 functions declared in src/sys.rs.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+# panics unwind (not abort): a bad tool call becomes an error reply, not a dead server

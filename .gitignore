@@ -1,0 +1,11 @@
+# never commit
+*.exe
+*.gguf
+*.basalt
+*.safetensors
+basalt/dist/*.zip
+*.log
+target/
+token.js
+.sdkey
+credentials/

@@ -1,0 +1,22 @@
+{
+  "type": "model",
+  "owner": "local",
+  "name": "qwen-4-optimal",
+  "dependencies": [
+    {
+      "type": "model",
+      "purpose": "baseModel",
+      "modelKeys": [
+        "sc117/qwen4-35b-a3b-abliterated-gsq-rco-gguf"
+      ],
+      "sources": [
+        {
+          "type": "huggingface",
+          "user": "SC117",
+          "repo": "Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF"
+        }
+      ]
+    }
+  ],
+  "revision": 1
+}

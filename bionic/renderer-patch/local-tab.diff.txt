@@ -1,0 +1,18 @@
+Bionic renderer patch: external API models (Basalt, 'Qwen 4 Optimal-B') under the Local tab of the model picker.
+Bionic version when this was made: 1.2.6+2   file: resources\app\.webpack-bionic\renderer\main_window.js
+main_window.js is an 8.5 MB minified one-liner, so the bundle is not shipped: this is the whole difference (1 hunk).
+Apply with apply-local-tab-patch.ps1 (verifies the hash first, backs up, -Undo restores). Verified by make-laptop-pack.ps1: replacing the
+search string in the stock file gives the patched file byte for byte: True.
+
+--- main_window.js   stock,   SHA-256 1E2492AA1FC9706FA30EA781F01820B539FBD8D334D96DDF8E9477975E5AB7EE   (8524915 bytes)
++++ main_window.js   patched, SHA-256 09E5BE2B6B5A997376351C953E46EF06358AD5878220491D59E7DD5CC0E899EA   (8524915 bytes)
+@@ byte offset 2460956, 36 bytes differ, file size unchanged @@
+-
+filter((e=>"local"===n?"indexed"===e.modelKind||"lmLink"===e.modelKind:"cloud"===e.modelKind||"externalApi"===e.modelKind||"chatGPTPlan"===e.modelKind));!0===e&&""!==t&&(r=(0,g
++
+filter((e=>"local"===n?"indexed"===e.modelKind||"lmLink"===e.modelKind||"externalApi"===e.modelKind:"cloud"===e.modelKind||"chatGPTPlan"===e.modelKind));!0===e&&""!==t&&(r=(0,g
+
+Search string (must occur exactly once):
+"local"===n?"indexed"===e.modelKind||"lmLink"===e.modelKind:"cloud"===e.modelKind||"externalApi"===e.modelKind||"chatGPTPlan"===e.modelKind
+Replacement (same length, "externalApi" moves from the cloud list to the local list):
+"local"===n?"indexed"===e.modelKind||"lmLink"===e.modelKind||"externalApi"===e.modelKind:"cloud"===e.modelKind||"chatGPTPlan"===e.modelKind
