@@ -1,7 +1,8 @@
 # Starts Basalt v0.9.0 with SC117's abliterated Qwen4-35B-A3B NVFP4 pack, local only (127.0.0.1:8080).
 # Run it yourself from PowerShell:  & "C:\Users\Huntress\.lmstudio\basalt\start-basalt.ps1"
 # Extra flags pass through, e.g. no drafter:  & "...\start-basalt.ps1" --spec 0
-# Slots (--max-running), default 8:        $env:KIT_BASALT_SLOTS = 16
+# Slots (--max-running), default 20:       $env:KIT_BASALT_SLOTS = 16
+# KV cache, default nvfp4 (int8 = trusty): $env:KIT_BASALT_KV = "int8"
 # The lead chat is NOT on Basalt, so all slots go to kit's helper agents (default: the lead keeps one slot):
 #                                          $env:KIT_BASALT_LEAD = "other"
 # Stop it with Ctrl+C in its window. Bionic should have no model loaded while it runs (both need the GPU).
@@ -38,7 +39,8 @@ if ($gate -and $gate.phase) {
   }
   return
 }
-$slots  = if ($env:KIT_BASALT_SLOTS) { [int]$env:KIT_BASALT_SLOTS } else { 8 }
+$slots  = if ($env:KIT_BASALT_SLOTS) { [int]$env:KIT_BASALT_SLOTS } else { 20 }   # tuned 2026-12-19: 20 slots peak
+$kv     = if ($env:KIT_BASALT_KV) { $env:KIT_BASALT_KV } else { "nvfp4" }               # nvfp4 = int8 on hard recall, +7% speed
 # cuBLAS 13 DLLs Basalt needs: LM Studio already ships them with its CUDA 13 engine
 $env:PATH = "C:\Users\Huntress\.lmstudio\extensions\backends\vendor\win-llama-cuda13-vendor-v1;" + $env:PATH
 Set-Location $root
@@ -46,7 +48,7 @@ if (-not (Test-Path ".venv")) { uv sync }          # one-time: Python packages f
 .\bin\basalt.exe doctor
 # Sampling defaults copied from Qwen 4 Optimal's model.yaml (Bionic sends no sampling for external models; a request's own values still win)
 $sampling = @("--temperature", "1", "--top-k", "20", "--top-p", "0.95", "--min-p", "0.01", "--presence-penalty", "0", "--repetition-penalty", "1")
-$sargs = @("serve", $model, "--host", "127.0.0.1", "--port", "$port", "--max-context", "262144", "--max-running", "$slots", "--kv", "int8", "--ple-io", "ram") + $sampling + $pass
+$sargs = @("serve", $model, "--host", "127.0.0.1", "--port", "$port", "--max-context", "262144", "--max-running", "$slots", "--kv", $kv, "--ple-io", "ram") + $sampling + $pass
 
 # the file a crashed earlier run left behind would send kit's helpers to a server that is not there yet
 Remove-Item $switch -ErrorAction SilentlyContinue

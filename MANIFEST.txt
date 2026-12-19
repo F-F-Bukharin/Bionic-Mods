@@ -15,7 +15,7 @@ bf26e85f6864dd295d636a1637d98b4b93ef83ed298f70c6bfb3756d51e45024         11951  
 b794c5aee04479696c74972e144b94117621c53a45b32bfde5f3ab5b40ac91a2         13736  atlas/mods-and-ui.md
 6a29e772b510986f6aaec25245082626ed7855f3a4495d97645437c224638ef8          9888  atlas/opti-loader-and-pc.md
 1966baf4f4870462bf521901dbf6c9a83a6804f63713abfb419b09448932f30f          6897  atlas/PENDING-DEPLOY-2026-12-12.md
-dd581d699541f87575b14858a981d9f3968b20b1860aa4d307a29c8e98062bf7          7693  atlas/SESSION-STATE-2026-12-18.md
+52a202d7bb9de9e898c4c013e0271367af3ede5edcf800dd8cb123703d7bc2bc         12272  atlas/SESSION-STATE-2026-12-18.md
 27ad8956b0952c44b7e77d5468c14f2fc20e9e2d07c02eb42c7bfd8039dbe8bc         11616  atlas/skills-and-prompts.md
 cd8a950f28c54dc2d2c2b31165dff7fcb4ca546bd66226f17bce40ef4e462e5b          2729  basalt/basalt-autorun.ps1
 0d71fa9ef6f38569e88b902003979a65f6d5afa63a0d5b6c28495541ec13d26c          5146  basalt/basalt-tune.next.ps1
@@ -28,7 +28,7 @@ cd8a950f28c54dc2d2c2b31165dff7fcb4ca546bd66226f17bce40ef4e462e5b          2729  
 0463b98bcaec7d39d7c24d6a9fd6ee03542fa9e6327dfb0dcc918e759f181847           906  basalt/model-notes/desktop-nvfp4-SHA256SUMS.txt
 b9b1aef364a6ad159dd75ad541fc1e42e757bb7ff5826943222fd42a0e160fe7          9126  basalt/model-notes/laptop-iq3xxs-README.md
 32bc7f6ca1e6b5cb794a48723f06db7f43536410cc01f0a5a0f5a053133383d2           116  basalt/model-notes/laptop-iq3xxs-SHA256SUMS.txt
-00692c838be28d4ca01d559c9aa8966f95fbce84719dd5c8894479da4d87d02d          5113  basalt/start-basalt.ps1
+b53a22c5f188150c5d28643cb1b416a7be1a962e5caff72c796b0cec739a255a          5347  basalt/start-basalt.ps1
 fc58f8fa2947daf5c3ccbd1967633ac1b5867758b60aa4146eb8934cb6dac22c          5174  basalt/start-basalt-laptop.ps1
 d82f4c922335363cbcb20a66a702768e24352cc5eb8437b0b4abd9295ea26758         10564  bench/agg.py
 1505fbbae5ab49c51413f33084a77e53e1d282a75749992f0683f775bde88b7d          7214  bench/basalt_bench.py
@@ -38,11 +38,14 @@ c27a0c90192753f98a36742c3caffed889e1ee738eeab88926564d720d55b746          3457  
 ffa20478e4a02efb060b997d3e1a7391d1db9c44ba22316d2e3d1f32013f7ae7          3411  bench/basalt_watch3.py
 43ff58bfd79f3f328fb1da53e1726c0b5db0949fb4d227eed5a67a9d8a4db24c          9779  bench/bench.py
 189617933c6cc577649774dfb5c0a72c297965ef91306254ae7229d6101447cd         34592  bench/bench2.py
+d31f5e4d80976877f8dc0ca4d01765aeded5e68b3e39a2d070a987566f331ab2         15105  bench/bench3.py
 1c8c7cf8f1a48289fdb78347928f78f0e0773901e4fa3f52f797ab881b377fdc          1519  bench/diag_load.py
 23edce0482fcbb1ff6593583a6a0ee18b87f65852d86731e2d6a29e775b2457d           849  bench/gpumem.ps1
+d4000e267d19fbc64cd28d1c88f601f1abbcedb39c68c13d0290b40678c997e6          3364  bench/live_game.py
 2ed4028d39764d5b6d1a1886d8f222c05328e3f25188e5dd69f65132c1dbfa75          1653  bench/live_slots.py
 5b502ffac23b6829a18254537458f1d383ac4498ae150c75cfc000e0b18a70c1          2693  bench/mock_test.py
-26dfbec5f607cf7720f4b40db39c0ea7d87ef25c669aac1c307959eccd35c942        228792  bench/results.jsonl
+ca4f437870a361199620436dfd12832573f68161e2f1fb9234e12920fcc6814f          5696  bench/mrun.py
+b2be9ff573cd5d2dff3573508abab06e77a25d35ce23956ba25b417507714a76        236148  bench/results.jsonl
 8e1abb403b20280b98210a61a55d7a5026b3fe4ad70f1a84660993019ce14a58         28375  bench/run_sets.py
 ca0c5adebf2d95c9b26f515738b6f065ca9ae872b0890b44f0379ff23e1bba01          1934  bench/waitgpu.py
 17e9616e220ffe0f7b86cef898d7c9e568e5d9205e7b64b1c8d8fa72fd17dac7          2249  bench/watch.py
@@ -59,6 +62,7 @@ de6043904c2dea96bfd3b30525685dc2aebf3d95ddb30bb754bbf4ff9408a99b         42274  
 94822c9cca11befe42c82a5c4e6bda9a600c45d7bb3f58eef786e98df447f59e         10798  bionic/Bionic's Mods/DESIGN-attachment-LM-Studio.md
 2db5010b23fdf1376332f110fba7a81d02f01c564599503335645f810b76eea9           686  bionic/Bionic's Mods/example-clock.off.js
 1c9f9a7ff11e1c09ad482c7a759a95cfe267cb1dfd70d30c47012d9f8fb04e16         45053  bionic/Bionic's Mods/images.js
+df7ae109a93c6d8fef060a9ea87a4b17f78826e3ab29778688c864a8adee1755          6765  bionic/Bionic's Mods/library-external.js
 99ba633dae36b324b8aa5287b6912459d4a5cc245369c779d05d7ffd719479ee          1194  bionic/Bionic's Mods/README.md
 23df93a5fe0f660bf1ad1fb6562b1ca485b6497ddc68017e0d400c21dd3d8bb1          8391  bionic/Bionic's Mods/skill-picker.js
 b8634a497d4c000368ff725105385cbb424dff7208ee851c993d4baa7d964148          7589  bionic/Bionic's Mods/skill-picker.js.bak-compact
@@ -104,7 +108,7 @@ d440141dd56e7e7f009525092c2a0d00971184c10bcd1059826f3fa954e33939          2696  
 7324fe321fbe0a9907c5b870ed57e1353dc009fcf2ae864a0570a4c90eab5bba           465  hub/models/local/nanbeige-optimal/manifest.json
 7f834bfda48560876284b84b882474c58471cb0bcf4533e9b3b76a29590a1be3          3577  hub/models/local/nanbeige-optimal/model.yaml
 7066aaf9b0c8388a83b0f1e1c818f343174e4c4b6d4cc496520ad40bd1d57abf           428  hub/models/local/qwen-4-optimal/manifest.json
-6d2bf46d55bf12c7593d5ceb28fb17da161c40761c71620d609ec8139ccf5eaa         27055  hub/models/local/qwen-4-optimal/model.yaml
+44ea3e9eb45f106e275df31120c1a966f4ec7afd35f9fff9ce1cbef0a9f7bdf3         26852  hub/models/local/qwen-4-optimal/model.yaml
 53b14e97ea35fd004bef6449a8923c8262364f99b65945da5faaddc10f7c16b6           472  hub/models/local/spark-optimal/manifest.json
 e5b47690c3acc39b9eb5e62d516b690fc58bd5ebc4431b5c2d40b44ab8bf426d          2539  hub/models/local/spark-optimal/model.yaml
 b6269a31713813e2a44f837654aee039773d1dff95681c6344490ee2f3702e37          2328  image-gen/chat-models.js
@@ -115,7 +119,7 @@ e1956f6bc0df1ebd464eae9299b0c2a5979c22db9530e7b30d6d8905df57dd4c         10056  
 7f8315bb9313ba4decba668b338ed8a373347bfed33ef80c3c0844dd44f3d647         15228  kit/assets/logos/nanbeige.png
 cfbb42a605896269a430bed98ae82d5d929e4947c0093e3a25838c237b07d85b         27140  kit/assets/logos/spark.png
 a6c34751a0bbae5950a19e5ef5fb28a83983ae84d719531a8501fd83ec7d48a8          3603  kit/BASALT-HOOK.md
-fdb700f50b89d0f03a0c7e16f2aa23c662226ec1ce21d06080abb4607219fb93       1821184  kit/bin/kit.exe
+ce082ba1d402b3764a35e567ed4f38a5068bd1054e789f44cad54b11d9b6c16d       1900032  kit/bin/kit.exe
 44caf72a541bc369acbeebdda03c0b1ec6c3d8128ca69b19c3defab6818c13b9           147  kit/Cargo.lock
 617c91ae6d8ff1af592870d69783f21a7239042d589799b8b292eaec6e79788d           554  kit/Cargo.toml
 457a8b16b0a6a72d813c436ba7b3b4289c070ad66bad1cd2752edd5d097e0d61          3653  kit/dist/kit/README.md
@@ -123,17 +127,17 @@ fdb700f50b89d0f03a0c7e16f2aa23c662226ec1ce21d06080abb4607219fb93       1821184  
 6fe1f2385caec4dd347f89daaaead9e9c288c134ce6b862c1f7b4610b4213469          1717  kit/dist/kit/skills/improve/SKILL.md
 b1b90d242d0bca9d03b1f5cdeaeade7836f80b899e50ca9c8d3017df395df294          3095  kit/dist/kit/skills/super-army/SKILL.md
 6e549108d0c72c2ea5fc1f1a9fd49bd86656c83d44d646d01213031c47a92eef          3831  kit/dist/README.md
-c2afb6e30f62455b3282f5d2e64d9b8e2d0d04067218be077d8799740921f873        147394  kit/src/agents.rs
-86cf53c260e5c8355e25764c68c7963fca5d5b1a9844315c7e00289c09472e0b         23769  kit/src/basalt.rs
-668bd60765c8091008f726b6d78979120ab66ccb14fcfb23d594b89c4cb189e0         21766  kit/src/bionic.rs
-23c3d56d6a42a57f8334bed5df5977deaea79fbbcac3e1b39fe899ced6c081c9         78082  kit/src/bionic_panel.js
+8dc358ee947308071ed360519309ba58d1dcf171fa2ae0f95634857a3fd91d9f        164806  kit/src/agents.rs
+5f26cfbba0713e92c390020d48791fe03fe0b30a272998536552b3b5a43c2217         26894  kit/src/basalt.rs
+fbf1c7bbd23ed444d5e4a1d08581bc66e140586f02fe4eebfa93ba08465c8569         28277  kit/src/bionic.rs
+d9159583cfa2b4a3090f2b3f53bdc3606524eafb6aff6f2a45bca347f94bfebb         85913  kit/src/bionic_panel.js
 bc8147bb18256ba212db5282b1c88210f769ccfcda4546d35cfa6235e69fc730         10859  kit/src/calc.rs
 f5a399ab0489387e99f2be492bdfb8d255aa607b78c04cc28064072904e78950         10207  kit/src/extras.rs
 b36631941df046709713019509f54393bf188b58fc48bcc75a120834b7aae8ba         34728  kit/src/files.rs
-e0cf363f0d35634c93c5dec340350de02b105f51a9c509de133be251d7c7a8db         84573  kit/src/gate.rs
+0ccd72e292df57576cac103b80b6d545f62b736766fbc3a597fbbfa842b78129        101840  kit/src/gate.rs
 3375bb872928f0e3c1140ec22a4fba5e3b44c1a66eec5d21ffca98fe115cad22         16891  kit/src/godot.rs
 18d2401ba1b70cfe0837d22c1ecf5dd86e65832c8b000f6fc1902cbbddb182ff          6312  kit/src/http.rs
-f41997ca7a5e8baf2ed75ed9f78cb7eec905d4d5d005d0e347a387b1f1b8dfe2        128121  kit/src/images.rs
+db262aec7face06a27b630223bd8f210d6ee0c63e11c66c207cd51a7073addd5        134864  kit/src/images.rs
 6becd9faa9fe0231a2461e531c5296884bd3d7d6d87f1321a2e00c50f1b672cd          7747  kit/src/json.rs
 90ff203c2614f74462af54622f0c023e4c6c5103aa70275b2166c365443e1561          5796  kit/src/logo.b64
 01d555349caeb79a9c827643a0c239dc6c956695191f20990655872068aab95e          1876  kit/src/logo_mistral.b64
@@ -143,7 +147,7 @@ f31e6b4f6517b322cf5789fafa7efb4dda4743a88383e274276fedea0b9699eb         37287  
 acfcbf2315913bd6dde29dde536337acac5eeb2abc26bb24ca69b571e413fa81         18840  kit/src/meter.rs
 2db5010b23fdf1376332f110fba7a81d02f01c564599503335645f810b76eea9           686  kit/src/mods_example.js
 99ba633dae36b324b8aa5287b6912459d4a5cc245369c779d05d7ffd719479ee          1194  kit/src/mods_readme.md
-aba6827eb6db1719ec7b0ab19cf8a8ce22f67ccae7ab63fbc0a22f22792746b6         12236  kit/src/sys.rs
+c5dfcc74a3bc04d325bb2c075cd2612562a6f55f5c160220cdbe267a530a7b21         13491  kit/src/sys.rs
 0fd0fe80ed613b3bb0244c518d15611b803b8cebfd350187a2c09582715bb98d         13730  kit/src/web.rs
 95d563589e72287609959d0d6de7930d5b5aa6a07fba701ba0761a7c3d427168          1108  kit/tools/gen-logos.py
 08890cd642adab4f200da660028c1e75cbdd856c25b4034750f3b502453532ec          1834  kit/tools/gen-skills-list.ps1
@@ -151,12 +155,12 @@ aba6827eb6db1719ec7b0ab19cf8a8ce22f67ccae7ab63fbc0a22f22792746b6         12236  
 dafcf26d69f182b5e1cd7b1afc8c34c904496ace10cba4726ce77180cbcb0c6a         21328  presets/apply-preset.ps1
 e165501f6d73f755ea6f3100b01838ebcc96636ce89e2cc181896efef04a2290         10957  presets/desktop-rtx5080-16gb.json
 ec897365782b9fcd214ece1869ed5acf7b5f5aab775c4140aae8e856a2e098b6         10528  presets/laptop-rtx5070ti-12gb.json
-3026a40069632be51d9f447717c4d852606430364b08f712ab3f08d9a8577a4f          8849  README.md
+4b06c5d292f2febb8e4028d2379bfd0aad2467b4a1b9d84ec9e7c29eaf2efa70          8849  README.md
 361b1ebff8c2640f486870c89bdbbaa9dbd10f3a9553bed5aac695c54fbb61bd           282  reference/backend-preferences-v2.json
-7a48d372088be6f156fb1d046bfb2f6047f5f42d6aa0626e9ed513656ed5111f          2837  reference/external-api-models.json
-433ceced9e9a904f9346fa032f92c9165b2071085473772f4ed887b93ea18739         12962  reference/model-data.json
+74f3e5aa9f4140c4762a31e8e85cc9477bd67e01bdb76076c850cdc6c4705580          3071  reference/external-api-models.json
+3e52a3adfd28b68b8b7d48fa9dcf3338bb5c3d3e1360a361b41f714bdca19e3a         12962  reference/model-data.json
 722c03f0084c7621d5c1f562bb82d4a88bda54533adbe99b4cf27faada8b37a8          2388  reference/ng-mcp.json
-0b2ee99e728bacdcc531cf95afc0136bbfeceb2697e830cda2bd0ea7db013030         12058  tools/config.desktop-reference.txt
+9ff95f4f921a37afb28eb757b289b5a271fb2fc063881937f32248da805cb34a         12082  tools/config.desktop-reference.txt
 facf2864d6b085d898a6aa87876116bc4c9b5680d3bcb6e68508be97ab24652e          7936  tools/good-enough/server_lite.py
 f6e1f81cdef5c388a1c9c44627d650669b0c2001c2981131091fec4900dc7a9e         20384  tools/good-enough/test_lite.py
 63af4e1a1e8cfc9a5e19bbea071a5cf3d1709c2ab215ee3ba7fad6a9ba2491bf        926208  tools/opti-loader.exe

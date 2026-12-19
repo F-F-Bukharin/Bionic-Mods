@@ -1,0 +1,5 @@
+# Flags kit's Basalt gate adds or replaces at start (read once when `kit --basalt` starts).
+# 2026-12-19 safety margins after the Basalt + llama.cpp VRAM overload:
+#  --ram-reserve-mib 12288  : leave 12 GB of RAM free for Windows and apps (Basalt default 2048)
+#  --vram-reserve-mib 1536  : leave 1.5 GB of VRAM spare (Basalt default on Windows 700)
+--ram-reserve-mib 12288 --vram-reserve-mib 1536

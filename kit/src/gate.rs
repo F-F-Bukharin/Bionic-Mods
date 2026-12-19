@@ -28,7 +28,8 @@
 //! Basalt's own default drafter; else passed as `--spec <n>`),KIT_BASALT_ARGS (extra flags), KIT_BASALT_ROOT,
 //! KIT_BASALT_MODEL, KIT_BASALT_HOLD_SECS (270: a held request gets a 503 "still loading, send again" past this while
 //! the start goes on, inside Bionic's 300 s header wait; 0 = wait for the start's end, the start running on the
-//! request's thread), KIT_BASALT_FS_EXEMPT (foreground processes whose fullscreen isn't a game: Bionic and the
+//! request's thread), KIT_BASALT_FS_EXEMPT_EXTRA (more exe names for the list below, comma-separated),
+//! KIT_BASALT_FS_EXEMPT (foreground processes whose fullscreen isn't a game, images::FS_EXEMPT: Bionic, Claude, editors, terminals and the
 //! browsers; 0 = none), and =0 turns off: KIT_BASALT_UNLOAD, KIT_BASALT_RESTORE, KIT_BASALT_GAMECHECK,
 //! KIT_BASALT_IMAGESCHECK, KIT_BASALT_SWITCH, KIT_BASALT_GRACEFUL, KIT_BASALT_ORIGINCHECK, and (each =0 brings back
 //! the old code):
@@ -38,6 +39,11 @@
 //!   again at once).
 //! - KIT_BASALT_KEEPLOADED: loading back leaves a model `lms ps` shows loaded alone (old: an idle one is reloaded).
 //! - KIT_BASALT_YIELD: a Bionic model loaded while Basalt is up and idle stops Basalt (both wouldn't fit in VRAM).
+//! - KIT_BASALT_YIELD_HARD: a llama-server.exe that starts while Basalt starts or runs stops Basalt within one tick
+//!   (5 s), mid-generation too (`/pause` waits 3 s, then the job ends it); the lms check also stops a busy Basalt.
+//!   2026-12-19: Bionic's own subagents loaded the llama.cpp Qwen beside Basalt and the PC nearly hung.
+//! - KIT_BASALT_MIN_FREE_RAM_MIB (40000) / KIT_BASALT_MIN_FREE_VRAM_MIB (14000): after the unload, a start is refused
+//!   (503, logged) while less is free (re-measured for up to 10 s; 0 = no check; unmeasurable = skipped and logged).
 //! - KIT_BASALT_WATCHCLIENT: a client that hangs up before Basalt's first byte cancels the request upstream.
 //! - KIT_BASALT_STRICT: POSTs with `Origin: null` are refused, and the work and /gate/* POSTs need
 //!   Content-Type: application/json (a web page can't send that without a CORS preflight).
@@ -99,7 +105,30 @@ unsafe extern "system" {
 
 /// Why the idle loop stops Basalt when the user loaded a model in Bionic (its models are then not loaded back).
 const YIELD: &str = "a Bionic model was loaded";
-const FS_EXEMPT: &str = "bionic.exe,chrome.exe,msedge.exe,firefox.exe,zen.exe,brave.exe,opera.exe,vivaldi.exe";
+/// Why the tick stops Basalt at once (KIT_BASALT_YIELD_HARD): Bionic started a llama.cpp model beside it.
+const HARD_YIELD: &str = "llama-server.exe appeared beside Basalt (hard yield)";
+
+/// The first process in `now` that was not in `base`: a llama-server.exe started after Basalt's spawn.
+fn new_pid(base: &[u32], now: &[u32]) -> Option<u32> {
+    now.iter().copied().find(|p| !base.contains(p))
+}
+
+/// Whether Basalt fits: Err (the 503's message) when free RAM or VRAM is below its floor. None = not measurable
+/// (that check is skipped, the caller logs it); a floor of 0 turns its check off.
+fn room_check(ram_free: Option<u64>, vram_free: Option<u64>, min_ram: u64, min_vram: u64) -> Result<(), String> {
+    let mut short = Vec::new();
+    if min_ram > 0 && let Some(r) = ram_free && r < min_ram {
+        short.push(format!("{r} MiB of RAM free, it needs {min_ram} (KIT_BASALT_MIN_FREE_RAM_MIB)"));
+    }
+    if min_vram > 0 && let Some(v) = vram_free && v < min_vram {
+        short.push(format!("{v} MiB of VRAM free, it needs {min_vram} (KIT_BASALT_MIN_FREE_VRAM_MIB)"));
+    }
+    if short.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Basalt won't start: {}. Close what holds the memory (another model, a game), then send again", short.join("; ")))
+    }
+}
 
 /// Everything the gate needs to know, read once (`from_env`); tests build their own.
 pub struct Cfg {
@@ -142,6 +171,13 @@ pub struct Cfg {
     pub preempt: bool,
     pub keep_loaded: bool,
     pub yield_llm: bool,
+    /// KIT_BASALT_YIELD_HARD: a llama-server.exe that appears while Basalt starts or runs stops Basalt at once, mid
+    /// generation too (two models in VRAM hang the PC: a failed request is the lesser harm)
+    pub yield_hard: bool,
+    /// KIT_BASALT_MIN_FREE_RAM_MIB / KIT_BASALT_MIN_FREE_VRAM_MIB: a start is refused (503) unless this much physical
+    /// RAM and VRAM is free once Bionic's models are unloaded; 0 = no check
+    pub min_free_ram_mib: u64,
+    pub min_free_vram_mib: u64,
     /// foreground processes whose fullscreen is not a game (lowercase file names)
     pub fs_exempt: Vec<String>,
     pub watch_client: bool,
@@ -152,15 +188,57 @@ pub struct Cfg {
     pub bind_retry: Option<Duration>,
 }
 
+/// The flags Basalt is started with beyond the built-in ones: `preset` (preset-flags.txt), then `extra` (KIT_BASALT_ARGS).
+pub struct Flags<'a> {
+    /// KIT_BASALT_KV (default nvfp4)
+    pub kv: &'a str,
+    /// KIT_BASALT_PLEIO (default ram)
+    pub ple_io: &'a str,
+    /// KIT_BASALT_SPEC: None or blank = no `--spec` (Basalt's own drafter)
+    pub spec: Option<&'a str>,
+    pub preset: Option<&'a str>,
+    pub extra: Option<&'a str>,
+}
+
+/// The name of a flag token (`--kv` of `--kv` and of `--kv=nvfp4`), None for a value.
+fn flag_name(t: &str) -> Option<&str> {
+    t.starts_with("--").then(|| t.split_once('=').map_or(t, |(k, _)| k))
+}
+
+/// Puts the flags of `text` (whitespace-separated; `#` starts a comment to the end of its line) into `groups`: a
+/// flag already there (`--kv nvfp4` or `--kv=nvfp4`) has its whole group (flag and values) replaced where it stands,
+/// a new one is added at the end. `--host` and `--port` stay the gate's: it proxies to that address.
+fn overlay(groups: &mut Vec<Vec<String>>, text: &str) {
+    let tokens = text.lines().map(|l| l.split('#').next().unwrap_or("")).flat_map(str::split_whitespace);
+    let mut new: Vec<Vec<String>> = Vec::new();
+    for t in tokens {
+        match new.last_mut() {
+            Some(g) if flag_name(t).is_none() => g.push(t.to_string()),
+            _ => new.push(vec![t.to_string()]), // a flag, or a stray value before any flag (kept as its own group)
+        }
+    }
+    for g in new {
+        let name = flag_name(&g[0]).map(str::to_string);
+        if matches!(name.as_deref(), Some("--host" | "--port")) {
+            continue;
+        }
+        match name.and_then(|n| groups.iter().position(|o| flag_name(&o[0]) == Some(n.as_str()))) {
+            Some(i) => groups[i] = g,
+            None => groups.push(g),
+        }
+    }
+}
+
 /// Basalt's command line: start-basalt.ps1's flags (sampling = Qwen 4 Optimal's model.yaml: Bionic sends none for
-/// external models), `--spec` when given, then the extra flags.
-fn basalt_args(model: &Path, inner: u16, ctx: u64, slots: u64, spec: Option<&str>, extra: Option<&str>) -> Vec<String> {
-    let mut args: Vec<String> = ["serve", &model.to_string_lossy(), "--host", "127.0.0.1", "--port", &inner.to_string()].iter().map(|s| s.to_string()).collect();
+/// external models), `--spec` when given, then preset-flags.txt and KIT_BASALT_ARGS, each flag of those replacing
+/// the built-in one of the same name instead of being passed twice.
+fn basalt_args(model: &Path, inner: u16, ctx: u64, slots: u64, f: &Flags) -> Vec<String> {
+    let mut groups: Vec<Vec<String>> = vec![vec!["--host".into(), "127.0.0.1".into()], vec!["--port".into(), inner.to_string()]];
     for (k, v) in [
         ("--max-context", ctx.to_string()),
         ("--max-running", slots.to_string()),
-        ("--kv", "int8".into()),
-        ("--ple-io", "ram".into()),
+        ("--kv", f.kv.trim().to_string()),
+        ("--ple-io", f.ple_io.trim().to_string()),
         ("--temperature", "1".into()),
         ("--top-k", "20".into()),
         ("--top-p", "0.95".into()),
@@ -168,15 +246,29 @@ fn basalt_args(model: &Path, inner: u16, ctx: u64, slots: u64, spec: Option<&str
         ("--presence-penalty", "0".into()),
         ("--repetition-penalty", "1".into()),
     ] {
-        args.push(k.into());
-        args.push(v);
+        groups.push(vec![k.into(), v]);
     }
-    if let Some(s) = spec.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("--spec".into());
-        args.push(s.into());
+    if let Some(s) = f.spec.map(str::trim).filter(|s| !s.is_empty()) {
+        groups.push(vec!["--spec".into(), s.into()]);
     }
-    args.extend(extra.unwrap_or_default().split_whitespace().map(str::to_string));
+    overlay(&mut groups, f.preset.unwrap_or_default());
+    overlay(&mut groups, f.extra.unwrap_or_default());
+    let mut args: Vec<String> = vec!["serve".into(), model.to_string_lossy().into_owned()];
+    args.extend(groups.into_iter().flatten());
     args
+}
+
+/// The value of flag `name` in a command line (`--kv nvfp4` or `--kv=nvfp4`; the last one counts), "" when absent.
+fn arg_value<'a>(args: &'a [String], name: &str) -> &'a str {
+    let mut out = "";
+    for (i, a) in args.iter().enumerate() {
+        if a == name {
+            out = args.get(i + 1).map_or("", |v| if v.starts_with("--") { "" } else { v.as_str() });
+        } else if let Some(v) = a.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+            out = v;
+        }
+    }
+    out
 }
 
 impl Cfg {
@@ -189,13 +281,15 @@ impl Cfg {
         let root = var("KIT_BASALT_ROOT").map(PathBuf::from).unwrap_or_else(|| base.join(r"v0.9.0\basalt-v0.9.0-windows-x64"));
         let model = var("KIT_BASALT_MODEL").map(PathBuf::from).unwrap_or_else(|| base.join(r"models\Qwen4-35B-A3B-abliterated-NVFP4.basalt"));
         let inner = num("KIT_BASALT_INNER_PORT", 8081) as u16;
-        // KIT_BASALT_SPEC unset or empty: no --spec (Basalt's default drafter, measured fastest at every load)
-        let args = basalt_args(&model, inner, num("KIT_BASALT_CONTEXT", 262_144), num("KIT_BASALT_SLOTS", 20), var("KIT_BASALT_SPEC").as_deref(), var("KIT_BASALT_ARGS").as_deref());
+        // KIT_BASALT_SPEC unset or empty: no --spec (Basalt's default drafter, measured fastest at every load).
+        // basalt\preset-flags.txt (optional, read once) and then KIT_BASALT_ARGS replace built-in flags by name.
+        let preset = std::fs::read_to_string(base.join("preset-flags.txt")).ok();
+        let (kv, ple_io) = (var("KIT_BASALT_KV").unwrap_or_else(|| "nvfp4".into()), var("KIT_BASALT_PLEIO").unwrap_or_else(|| "ram".into()));
+        let (spec, extra) = (var("KIT_BASALT_SPEC"), var("KIT_BASALT_ARGS"));
+        let flags = Flags { kv: &kv, ple_io: &ple_io, spec: spec.as_deref(), preset: preset.as_deref(), extra: extra.as_deref() };
+        let args = basalt_args(&model, inner, num("KIT_BASALT_CONTEXT", 262_144), num("KIT_BASALT_SLOTS", 20), &flags);
         let hold = num("KIT_BASALT_HOLD_SECS", 270);
-        let fs_exempt = match var("KIT_BASALT_FS_EXEMPT") {
-            Some(v) if v == "0" => Vec::new(),
-            v => v.as_deref().unwrap_or(FS_EXEMPT).split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect(),
-        };
+        let fs_exempt = images::fs_exempt_list(var("KIT_BASALT_FS_EXEMPT").as_deref(), var("KIT_BASALT_FS_EXEMPT_EXTRA").as_deref());
         // cuBLAS 13 DLLs: LM Studio's CUDA 13 engine ships them
         let vendor = home.join(r".lmstudio\extensions\backends\vendor\win-llama-cuda13-vendor-v1");
         let path = format!("{};{}", vendor.display(), std::env::var("PATH").unwrap_or_default());
@@ -229,6 +323,12 @@ impl Cfg {
             preempt: on("KIT_BASALT_PREEMPT"),
             keep_loaded: on("KIT_BASALT_KEEPLOADED"),
             yield_llm: on("KIT_BASALT_YIELD"),
+            yield_hard: on("KIT_BASALT_YIELD_HARD"),
+            // Basalt's working set measured ~35.7 GB (its pinned RAM included); apps take 15-20 GB of the 61.7 GB
+            min_free_ram_mib: num("KIT_BASALT_MIN_FREE_RAM_MIB", 40_000),
+            // the RTX 5080 has 16 303 MiB and shows ~15 180 free with nothing loaded: 15 500 would refuse every start.
+            // Basalt holds ~15 GB with --vram-reserve-mib; 14 000 still catches a second model (or a game) on the GPU.
+            min_free_vram_mib: num("KIT_BASALT_MIN_FREE_VRAM_MIB", 14_000),
             fs_exempt,
             watch_client: on("KIT_BASALT_WATCHCLIENT"),
             strict: on("KIT_BASALT_STRICT"),
@@ -384,6 +484,11 @@ struct St {
     want_start: bool,
     /// when the idle loop last asked lms whether the user loaded a model (KIT_BASALT_YIELD)
     llm_check: Option<Instant>,
+    /// KIT_BASALT_YIELD_HARD: watching for llama-server.exe (from Basalt's spawn until it stops), the ids that ran at
+    /// the spawn (a process the unload left exiting is not a new model), and the tick's reused list
+    llama_watch: bool,
+    llama_base: Vec<u32>,
+    llama_now: Vec<u32>,
 }
 
 pub struct Gate {
@@ -414,6 +519,7 @@ impl Drop for StartGuard<'_> {
             g.phase = Phase::Stopped;
             g.err = Some("Basalt failed to start".into());
             g.stop_req = false;
+            g.llama_watch = false;
             self.0.cv.notify_all();
         }
     }
@@ -421,10 +527,12 @@ impl Drop for StartGuard<'_> {
 
 /// Why the idle loop should stop Basalt (or finish a stop) now, from what it sees. `user_llm`: the user loaded a
 /// model in Bionic meanwhile.
-fn idle_step(phase: Phase, up: bool, active: usize, since_last: Duration, idle: Option<Duration>, has_unloaded: bool, user_llm: bool) -> Option<&'static str> {
+/// `hard` (KIT_BASALT_YIELD_HARD): the user's model wins mid-generation too.
+#[allow(clippy::too_many_arguments)]
+fn idle_step(phase: Phase, up: bool, active: usize, since_last: Duration, idle: Option<Duration>, has_unloaded: bool, user_llm: bool, hard: bool) -> Option<&'static str> {
     match phase {
         Phase::Running if !up => Some("Basalt exited"),
-        Phase::Running if active == 0 && user_llm => Some(YIELD),
+        Phase::Running if (active == 0 || hard) && user_llm => Some(YIELD),
         Phase::Running if active == 0 && idle.is_some_and(|d| since_last > d) => Some("idle"),
         Phase::Stopped if has_unloaded => Some("loading Bionic's model back"),
         _ => None,
@@ -455,6 +563,9 @@ impl Gate {
                 refused_until: None,
                 want_start: false,
                 llm_check: None,
+                llama_watch: false,
+                llama_base: Vec::new(),
+                llama_now: Vec::new(),
             }),
             cv: Condvar::new(),
             conns: AtomicUsize::new(0),
@@ -620,6 +731,7 @@ impl Gate {
             }
             g.phase = Phase::Stopped;
             g.err = Some(e.clone());
+            g.llama_watch = false;
         }
         g.stop_req = false;
         guard.1 = true;
@@ -667,6 +779,15 @@ impl Gate {
         if stop_req() {
             return Err("Basalt's start was stopped".into());
         }
+        self.check_room()?;
+        if cfg.yield_hard {
+            // the llama-server.exe still running now (one the unload left exiting) is the baseline; any other one
+            // that shows up from here on is a model loaded beside Basalt
+            let mut g = self.lock();
+            let St { llama_base, .. } = &mut *g;
+            images::pids_of("llama-server.exe", llama_base);
+            g.llama_watch = true;
+        }
         self.log(&format!("starting Basalt: {} {}", cfg.exe.display(), cfg.args.join(" ")));
         let mut run = spawn(cfg)?;
         drop(gpu); // basalt.exe runs now: the Images server's check sees it
@@ -696,6 +817,50 @@ impl Gate {
         }
     }
 
+    /// Free RAM and VRAM against their floors (`room_check`). An unload just done frees its memory as llama-server
+    /// exits, so a shortfall is measured again for up to 10 s before the start is refused.
+    fn check_room(&self) -> Result<(), String> {
+        let cfg = &self.cfg;
+        if cfg.min_free_ram_mib == 0 && cfg.min_free_vram_mib == 0 {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        loop {
+            let ram = crate::sys::avail_ram_mib();
+            let vram = if cfg.min_free_vram_mib > 0 { crate::sys::free_vram_mib() } else { None };
+            let r = room_check(ram, vram, cfg.min_free_ram_mib, cfg.min_free_vram_mib);
+            if r.is_ok() || t0.elapsed() > Duration::from_secs(10) || self.lock().stop_req {
+                if ram.is_none() || (cfg.min_free_vram_mib > 0 && vram.is_none()) {
+                    self.log(&format!("free memory not fully measurable (RAM {ram:?} MiB, VRAM {vram:?} MiB): that check was skipped"));
+                }
+                if let Err(e) = &r {
+                    self.log(&format!("start refused: {e}"));
+                }
+                return r;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// KIT_BASALT_YIELD_HARD, from the tick: a llama-server.exe that started after Basalt's spawn (pid), while Basalt
+    /// starts or runs. One process-list snapshot (about a millisecond) into a reused list.
+    fn llama_appeared(&self) -> Option<u32> {
+        if !self.cfg.yield_hard {
+            return None;
+        }
+        let mut g = self.lock();
+        if !g.llama_watch || !matches!(g.phase, Phase::Starting | Phase::Running) {
+            return None;
+        }
+        let St { llama_base, llama_now, .. } = &mut *g;
+        if !images::pids_of("llama-server.exe", llama_now) {
+            return None;
+        }
+        // a baseline process that exited is forgotten, so its id coming back on a new process counts as new
+        llama_base.retain(|p| llama_now.contains(p));
+        new_pid(llama_base, llama_now)
+    }
+
     /// Stops Basalt and loads Bionic's models back, without holding the lock meanwhile. `cond` is checked under the
     /// lock first and again after any wait (the reason may have gone). Returns whether it stopped (or found nothing).
     /// `give`: load Bionic's models back (false when the user loaded one: their choice stands).
@@ -714,14 +879,17 @@ impl Gate {
                 Phase::Stopped if g.unloaded.is_empty() => return true,
                 Phase::Running | Phase::Stopped => {
                     g.phase = Phase::Stopping;
+                    g.llama_watch = false;
                     let run = g.run.take();
                     let list = std::mem::take(&mut g.unloaded);
                     drop(g);
                     self.remove_switch();
                     if let Some(run) = run {
                         if self.cfg.graceful {
-                            // lets Basalt release the model in order; the job ends the tree right after either way
-                            let _ = crate::http::request(self.cfg.inner, "POST", "/pause", Some("{\"unload\":true}"), Duration::from_secs(15));
+                            // lets Basalt release the model in order; the job ends the tree right after either way.
+                            // A hard yield waits 3 s at most: the other model is loading into the same VRAM.
+                            let wait = Duration::from_secs(if why == HARD_YIELD { 3 } else { 15 });
+                            let _ = crate::http::request(self.cfg.inner, "POST", "/pause", Some("{\"unload\":true}"), wait);
                         }
                         drop(run);
                         self.log(&format!("Basalt stopped ({why})"));
@@ -784,7 +952,7 @@ impl Gate {
 
     fn idle_reason(&self, st: &mut St, user_llm: bool) -> Option<&'static str> {
         let up = self.alive(st);
-        idle_step(st.phase, up, st.active, st.last.elapsed(), self.cfg.idle, !st.unloaded.is_empty(), user_llm)
+        idle_step(st.phase, up, st.active, st.last.elapsed(), self.cfg.idle, !st.unloaded.is_empty(), user_llm, self.cfg.yield_hard)
     }
 
     /// Whether the user loaded a model in Bionic while Basalt is up and idle. lms is asked at most every 30 s, and
@@ -795,7 +963,8 @@ impl Gate {
         }
         {
             let mut g = self.lock();
-            if g.phase != Phase::Running || g.active != 0 || g.llm_check.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            // with the hard yield, a model loaded mid-generation counts too
+            if g.phase != Phase::Running || (g.active != 0 && !self.cfg.yield_hard) || g.llm_check.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
                 return false;
             }
             if !images::running("llama-server.exe") || !images::running("Bionic.exe") {
@@ -808,6 +977,18 @@ impl Gate {
 
     /// One pass of the idle loop.
     fn tick(&self) {
+        if let Some(pid) = self.llama_appeared() {
+            let (phase, active) = {
+                let g = self.lock();
+                (g.phase.name(), g.active)
+            };
+            self.log(&format!(
+                "!!! llama-server.exe (pid {pid}) started while Basalt is {phase} with {active} request(s) in flight: two models in VRAM hang the PC. Stopping Basalt NOW (KIT_BASALT_YIELD_HARD=0 turns this off)"
+            ));
+            // Bionic's models are not loaded back: one is loading already
+            self.stop(HARD_YIELD, false, |_, st| matches!(st.phase, Phase::Starting | Phase::Running));
+            return;
+        }
         let user_llm = self.user_llm_loaded();
         let why = {
             let mut g = self.lock();
@@ -837,14 +1018,21 @@ impl Gate {
         let up = self.alive(&mut g);
         let pid = g.run.as_ref().map_or(0, |r| r.child.id());
         let unloaded = g.unloaded.iter().map(|m| json::quote(&m.id)).collect::<Vec<_>>().join(",");
+        // what Basalt runs with (or will, on the next prompt), from its command line: the Agents panel shows the
+        // backend's capacity while Basalt is stopped. 0 / "" for what the line doesn't set.
+        let num = |k: &str| arg_value(&self.cfg.args, k).parse::<u64>().unwrap_or(0);
         format!(
-            "{{\"phase\":\"{}\",\"up\":{up},\"pid\":{pid},\"active\":{},\"idleSeconds\":{},\"idleLimitSeconds\":{},\"unloaded\":[{unloaded}],\"error\":{},\"model\":{},\"port\":{},\"basaltPort\":{}}}",
+            "{{\"phase\":\"{}\",\"up\":{up},\"pid\":{pid},\"active\":{},\"idleSeconds\":{},\"idleLimitSeconds\":{},\"unloaded\":[{unloaded}],\"error\":{},\"model\":{},\"label\":{},\"slots\":{},\"context\":{},\"kv\":{},\"port\":{},\"basaltPort\":{}}}",
             g.phase.name(),
             g.active,
             g.last.elapsed().as_secs(),
             self.cfg.idle.map_or(0, |d| d.as_secs()),
             g.err.as_deref().map_or("null".to_string(), json::quote),
             json::quote(&self.cfg.model_id),
+            json::quote(&crate::basalt::label_of(&self.cfg.model_id)),
+            num("--max-running"),
+            num("--max-context"),
+            json::quote(arg_value(&self.cfg.args, "--kv")),
             self.cfg.port,
             self.cfg.inner
         )
@@ -906,6 +1094,7 @@ impl Gate {
         };
         let h = parse_head(head);
         if self.cfg.origin_check && !local_ok(h.host, h.origin) {
+            self.log(&format!("refused {} {}: foreign Host/Origin (host {:?}, origin {:?})", h.method, h.path, h.host, h.origin));
             respond(&mut c, 403, "{\"error\":{\"message\":\"the Basalt gate answers this PC's apps only\"}}");
             return;
         }
@@ -921,6 +1110,7 @@ impl Gate {
         let expect = h.expect;
         let up_head = upstream_head(head, self.cfg.inner);
         let have = filled - (end + 4);
+        let what = format!("{} {}", h.method, h.path);
         let (post, null_origin, json_body) = (h.method == "POST", h.origin.is_some_and(|o| o.eq_ignore_ascii_case("null")), h.json);
         // an early answer reads the body first: Windows resets a socket closed with unread bytes, and the client
         // would see the reset instead of the answer
@@ -935,9 +1125,11 @@ impl Gate {
             // a sandboxed iframe or a data:/file: page sends Origin: null; a web page can only send JSON after a CORS
             // preflight, which the gate never grants
             if null_origin {
+                self.log(&format!("refused {what}: Origin null"));
                 return answer(&mut c, 403, &error_json("the Basalt gate doesn't take POSTs from pages without an origin (Origin: null)"));
             }
             if matches!(route, Route::Work | Route::Start | Route::Stop) && !json_body {
+                self.log(&format!("refused {what}: Content-Type is not application/json"));
                 return answer(&mut c, 415, &error_json("send Content-Type: application/json"));
             }
         }
@@ -1352,28 +1544,99 @@ mod tests {
     #[test]
     fn idle_steps() {
         let (m, s) = (Duration::from_secs(60), Duration::from_secs(1));
-        assert_eq!(idle_step(Phase::Running, true, 0, 2 * m, Some(m), false, false), Some("idle"));
-        assert_eq!(idle_step(Phase::Running, true, 1, 2 * m, Some(m), false, false), None, "a stream in flight keeps it");
-        assert_eq!(idle_step(Phase::Running, true, 0, s, Some(m), false, false), None);
-        assert_eq!(idle_step(Phase::Running, true, 0, 99 * m, None, false, false), None, "idle stop off");
-        assert_eq!(idle_step(Phase::Running, false, 3, s, Some(m), false, false), Some("Basalt exited"));
-        assert_eq!(idle_step(Phase::Stopped, false, 0, s, Some(m), true, false), Some("loading Bionic's model back"));
-        assert_eq!(idle_step(Phase::Stopped, false, 0, s, Some(m), false, false), None);
-        assert_eq!(idle_step(Phase::Starting, false, 0, 99 * m, Some(m), true, false), None);
+        assert_eq!(idle_step(Phase::Running, true, 0, 2 * m, Some(m), false, false, false), Some("idle"));
+        assert_eq!(idle_step(Phase::Running, true, 1, 2 * m, Some(m), false, false, false), None, "a stream in flight keeps it");
+        assert_eq!(idle_step(Phase::Running, true, 0, s, Some(m), false, false, false), None);
+        assert_eq!(idle_step(Phase::Running, true, 0, 99 * m, None, false, false, false), None, "idle stop off");
+        assert_eq!(idle_step(Phase::Running, false, 3, s, Some(m), false, false, false), Some("Basalt exited"));
+        assert_eq!(idle_step(Phase::Stopped, false, 0, s, Some(m), true, false, false), Some("loading Bionic's model back"));
+        assert_eq!(idle_step(Phase::Stopped, false, 0, s, Some(m), false, false, false), None);
+        assert_eq!(idle_step(Phase::Starting, false, 0, 99 * m, Some(m), true, false, false), None);
         // the user loaded a model in Bionic: Basalt yields once nothing runs on it
-        assert_eq!(idle_step(Phase::Running, true, 0, s, None, false, true), Some(YIELD));
-        assert_eq!(idle_step(Phase::Running, true, 2, s, None, false, true), None, "not mid-generation");
-        assert_eq!(idle_step(Phase::Stopped, false, 0, s, None, false, true), None);
+        assert_eq!(idle_step(Phase::Running, true, 0, s, None, false, true, false), Some(YIELD));
+        assert_eq!(idle_step(Phase::Running, true, 2, s, None, false, true, false), None, "not mid-generation");
+        assert_eq!(idle_step(Phase::Stopped, false, 0, s, None, false, true, false), None);
+        // KIT_BASALT_YIELD_HARD: mid-generation too (2026-12-19: Basalt waited 2 min for active == 0 and the PC hung)
+        assert_eq!(idle_step(Phase::Running, true, 2, s, None, false, true, true), Some(YIELD));
+        assert_eq!(idle_step(Phase::Running, true, 2, s, None, false, false, true), None, "no model loaded: nothing to yield to");
+    }
+
+    #[test]
+    fn a_new_llama_server_is_told_apart_from_the_one_the_unload_left() {
+        assert_eq!(new_pid(&[], &[]), None);
+        assert_eq!(new_pid(&[40], &[40]), None, "the process the unload left exiting");
+        assert_eq!(new_pid(&[40], &[40, 46756]), Some(46756));
+        assert_eq!(new_pid(&[], &[46756]), Some(46756), "none at the spawn: any one is new");
+        assert_eq!(new_pid(&[40, 41], &[41]), None);
+    }
+
+    #[test]
+    fn room_check_refuses_with_the_numbers() {
+        assert_eq!(room_check(Some(46_230), Some(15_177), 40_000, 14_000), Ok(()));
+        let e = room_check(Some(30_000), Some(15_177), 40_000, 14_000).unwrap_err();
+        assert!(e.contains("30000 MiB of RAM free, it needs 40000") && !e.contains("VRAM"), "{e}");
+        let e = room_check(Some(46_000), Some(1_200), 40_000, 14_000).unwrap_err();
+        assert!(e.contains("1200 MiB of VRAM free, it needs 14000") && !e.contains("of RAM"), "{e}");
+        let e = room_check(Some(1), Some(1), 40_000, 14_000).unwrap_err();
+        assert!(e.contains("RAM") && e.contains("VRAM"), "both named: {e}");
+        assert_eq!(room_check(None, None, 40_000, 14_000), Ok(()), "not measurable: skipped (logged by the caller)");
+        assert_eq!(room_check(Some(1), Some(1), 0, 0), Ok(()), "floors of 0 turn the checks off");
+    }
+
+    #[test]
+    fn the_safety_preset_parses_with_comments_and_two_flags_on_a_line() {
+        // basalt\preset-flags.txt as written 2026-12-19
+        let preset = "# Flags kit's Basalt gate adds or replaces at start\n#  --ram-reserve-mib 12288  : leave 12 GB\n#  --vram-reserve-mib 1536  : leave 1.5 GB\n--ram-reserve-mib 12288 --vram-reserve-mib 1536\n";
+        let f = Flags { kv: "nvfp4", ple_io: "ram", spec: None, preset: Some(preset), extra: None };
+        let a = basalt_args(Path::new("m"), 8081, 262_144, 20, &f);
+        assert_eq!((arg_value(&a, "--ram-reserve-mib"), arg_value(&a, "--vram-reserve-mib")), ("12288", "1536"));
+        assert_eq!(a.iter().filter(|x| x.starts_with("--ram-reserve") || x.starts_with("--vram-reserve")).count(), 2, "comment lines add nothing: {a:?}");
     }
 
     #[test]
     fn basalt_args_and_spec() {
-        let a = basalt_args(Path::new("m.basalt"), 8081, 1024, 20, None, None);
+        let f = |spec, preset, extra| Flags { kv: "nvfp4", ple_io: "ram", spec, preset, extra };
+        let a = basalt_args(Path::new("m.basalt"), 8081, 1024, 20, &f(None, None, None));
         assert!(!a.iter().any(|x| x == "--spec"), "no --spec by default: Basalt's own drafter");
-        assert!(a.windows(2).any(|w| w[0] == "--max-running" && w[1] == "20"));
-        assert!(!basalt_args(Path::new("m"), 1, 1, 1, Some("  "), None).iter().any(|x| x == "--spec"), "empty = default drafter");
-        let a = basalt_args(Path::new("m"), 1, 1, 1, Some("0"), Some("--foo 1"));
+        assert_eq!(&a[..6], ["serve", "m.basalt", "--host", "127.0.0.1", "--port", "8081"]);
+        assert_eq!((arg_value(&a, "--max-running"), arg_value(&a, "--max-context")), ("20", "1024"));
+        assert_eq!((arg_value(&a, "--kv"), arg_value(&a, "--ple-io")), ("nvfp4", "ram"), "KV and PLE I/O defaults");
+        assert!(!basalt_args(Path::new("m"), 1, 1, 1, &f(Some("  "), None, None)).iter().any(|x| x == "--spec"), "empty = default drafter");
+        let a = basalt_args(Path::new("m"), 1, 1, 1, &f(Some("0"), None, Some("--foo 1")));
         assert_eq!(&a[a.len() - 4..], ["--spec", "0", "--foo", "1"]);
+        // KIT_BASALT_KV / KIT_BASALT_PLEIO
+        let a = basalt_args(Path::new("m"), 1, 1, 1, &Flags { kv: "int8", ple_io: "vram", spec: None, preset: None, extra: None });
+        assert_eq!((arg_value(&a, "--kv"), arg_value(&a, "--ple-io")), ("int8", "vram"));
+    }
+
+    #[test]
+    fn preset_and_extra_flags_replace_built_ins_instead_of_duplicating() {
+        let count = |a: &[String], n: &str| a.iter().filter(|x| flag_name(x) == Some(n)).count();
+        let f = |preset, extra| Flags { kv: "nvfp4", ple_io: "ram", spec: Some("2"), preset, extra };
+        // preset-flags.txt: comments, several lines, both flag forms, a new flag with no value, a multi-value flag
+        let preset = "# tuned tonight\n--kv int8 --max-running 16\n--top-k=40   # sampler\n--cuda-graphs\n--gpus 0 1\n";
+        let a = basalt_args(Path::new("m"), 8081, 262_144, 20, &f(Some(preset), None));
+        assert_eq!((arg_value(&a, "--kv"), arg_value(&a, "--max-running"), arg_value(&a, "--top-k")), ("int8", "16", "40"));
+        for n in ["--kv", "--max-running", "--top-k", "--spec", "--max-context"] {
+            assert_eq!(count(&a, n), 1, "{n} once: {a:?}");
+        }
+        // replaced where it stood; new flags at the end in their order, with all their values
+        let at = |n: &str| a.iter().position(|x| flag_name(x) == Some(n)).unwrap();
+        assert!(at("--kv") < at("--temperature") && at("--max-running") < at("--kv"));
+        assert_eq!(&a[a.len() - 4..], ["--cuda-graphs", "--gpus", "0", "1"]);
+        // KIT_BASALT_ARGS after the preset: its flag wins over both the preset's and the built-in, still once
+        let a = basalt_args(Path::new("m"), 8081, 262_144, 20, &f(Some(preset), Some("--kv fp8 --spec 0 --max-running=12 --new x")));
+        assert_eq!((arg_value(&a, "--kv"), arg_value(&a, "--spec"), arg_value(&a, "--max-running")), ("fp8", "0", "12"));
+        assert_eq!((count(&a, "--kv"), count(&a, "--spec"), count(&a, "--max-running"), count(&a, "--new")), (1, 1, 1, 1));
+        // the gate's own address can't be moved (it proxies there)
+        let a = basalt_args(Path::new("m"), 8081, 1, 1, &f(Some("--port 9999 --host 0.0.0.0"), Some("--port=1")));
+        assert_eq!(&a[2..6], ["--host", "127.0.0.1", "--port", "8081"]);
+        assert_eq!((count(&a, "--port"), count(&a, "--host")), (1, 1));
+        // nothing given: the built-in line
+        assert_eq!(basalt_args(Path::new("m"), 1, 1, 1, &f(Some(""), Some("  "))), basalt_args(Path::new("m"), 1, 1, 1, &f(None, None)));
+        // arg_value reads the last value, either form; a flag with no value reads ""
+        let v: Vec<String> = ["--a", "1", "--b=2", "--c", "--a", "3"].iter().map(|s| s.to_string()).collect();
+        assert_eq!((arg_value(&v, "--a"), arg_value(&v, "--b"), arg_value(&v, "--c"), arg_value(&v, "--z")), ("3", "2", "", ""));
     }
 
     #[test]
@@ -1559,6 +1822,10 @@ mod tests {
             keep_loaded: true,
             // never lms, the named GPU lock or the foreground window in tests either
             yield_llm: false,
+            // nor this PC's real llama-server.exe, RAM or nvidia-smi
+            yield_hard: false,
+            min_free_ram_mib: 0,
+            min_free_vram_mib: 0,
             fs_exempt: Vec::new(),
             watch_client: true,
             strict: true,
@@ -1600,7 +1867,12 @@ mod tests {
 
     #[test]
     fn models_and_health_answer_without_starting_basalt() {
-        let (gate, port) = test_gate("models", &[], None);
+        // never spawned here: the command line only feeds /gate/status
+        let (gate, port) = test_gate_with("models", &[], None, |c| c.args.extend(["--max-running", "20", "--max-context=262144", "--kv", "nvfp4"].map(String::from)));
+        let r = call(port, "GET", "/gate/status", "", "");
+        for want in [r#""phase":"stopped""#, r#""slots":20"#, r#""context":262144"#, r#""kv":"nvfp4""#, r#""model":"Fake-Model.basalt""#, r#""label":"Fake Model""#] {
+            assert!(r.contains(want), "{want} in {r}");
+        }
         let r = call(port, "GET", "/v1/models", "", "");
         assert!(r.starts_with("HTTP/1.1 200") && r.contains("\"id\":\"Fake-Model.basalt\""), "{r}");
         assert!(call(port, "GET", "/v1/models/Fake-Model.basalt", "", "").contains("\"object\":\"model\""));

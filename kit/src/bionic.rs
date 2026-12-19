@@ -116,31 +116,77 @@ fn patch_csp(renderer: &std::path::Path) -> Result<Option<&'static str>, String>
     Ok(did)
 }
 
-/// Auto-reviewer prompt patches in Bionic's main\app.js:
-/// 1. Tell the reviewer explicitly that shell_command runs Git Bash (/usr/bin/bash), NOT PowerShell 5.1.
-/// 2. Treat routine local dev commands (git worktree/commit/cherry-pick, cargo, godot, cp, python) as low risk.
-/// 3. Forbid empty "" values for optional reason fields (prevents Zod min(1) crash on risky_reason).
-const REVIEWER_PATCHES: &[(&str, &str)] = &[
+/// Auto-reviewer prompt patches (the "Shell Approval Reviewer" subagent). The prompt exists twice: in main\app.js,
+/// where every space is written `\x20`, and in renderer\main_window.js, where the text is raw. The pairs below are
+/// plain text (old, new); `reviewer_pairs` encodes them for each file. New text holds no quote, backslash or newline
+/// (a test checks), so it is safe inside either JS string.
+/// 1. Routine local dev commands are low risk, unless the command itself reaches outside the project or sends data away.
+/// 2. `correct`: shell_command runs Git Bash (/usr/bin/bash), NOT PowerShell 5.1 (the kit `run` tool is PowerShell);
+///    names what is never an error (style, `which`, `2>/dev/null`, ...) and what is (syntax errors, the wrong shell's
+///    syntax, made-up output), so a small local reviewer stops nitpicking.
+/// 3. Forbid empty "" values for optional reason fields (prevents the Zod min(1) crash on risky_reason).
+/// 4. The intro calls the assistant "less capable"; tell the reviewer most commands are fine, so it does not invent problems.
+const REVIEWER_TEXT: &[(&str, &str)] = &[
     (
-        r"Ordinary\x20changes\x20inside\x20the\x20project\x20are\x20low\x20risk.",
-        r"Ordinary\x20changes\x20inside\x20the\x20project\x20are\x20low\x20risk.\x20Local\x20git\x20worktree,\x20branch,\x20commit,\x20cherry-pick,\x20diff,\x20cargo,\x20godot,\x20python,\x20node,\x20cp,\x20and\x20file\x20edits\x20inside\x20the\x20project\x20or\x20.lmstudio\x20scratchpads\x20are\x20always\x20low\x20risk.",
+        "Ordinary changes inside the project are low risk.",
+        "Routine changes inside the project are low risk. Local git worktree, branch, commit, cherry-pick, diff, cargo, godot, python, node, cp, and file edits inside the project or .lmstudio scratchpads are low risk too, unless the specific command deletes or overwrites things outside them or sends data off this PC.",
     ),
     (
-        r"Check\x20the\x20shell\x20syntax,\x20quoting\x20and\x20escaping,\x20paths,\x20working\x20directory,\x20and\x20obvious\x20logic\x20errors.",
-        r"The\x20shell\x20is\x20Git\x20Bash\x20(/usr/bin/bash),\x20NOT\x20PowerShell\x205.1:\x20bash\x20syntax\x20(&&,\x20pipes,\x20head,\x20tail,\x20grep,\x20sed,\x20awk,\x20md5sum,\x20for/do/done,\x202>/dev/null,\x20cp,\x20ls,\x20forward\x20slashes)\x20is\x20valid.\x20Be\x20lenient;\x20only\x20flag\x20correct=false\x20if\x20it\x20will\x20clearly\x20fail\x20or\x20hit\x20the\x20wrong\x20file.",
+        "Check the shell syntax, quoting and escaping, paths, working directory, and obvious logic errors.",
+        "The shell is Git Bash (/usr/bin/bash), NOT PowerShell 5.1 and not cmd.exe: bash syntax (&&, ||, ;, pipes, which, command -v, type -a, head, tail, grep, sed, awk, md5sum, for/do/done, 2>/dev/null, cp, ls, C:/x and /c/x paths, quoted backslash paths, powershell -Command calls) is valid. Only the separate kit `run` tool is PowerShell 5.1 (; not &&, no head or grep): judge a command for that tool by PowerShell rules. Set correct=false only for a real defect: a syntax error, PowerShell or cmd syntax pasted straight into bash (Get-ChildItem, $env:X, dir /s, %VAR%), a path or flag that read-only evidence shows is wrong, a command that cannot achieve the stated goal, or a command that only echoes a made-up result instead of doing the work. Style, verbosity, speed, missing error handling, a nicer tool existing, or anything you cannot verify are not defects; when in doubt, correct=true.",
     ),
     (
-        r"Omit\x20reason\x20fields\x20when\x20they\x20are\x20not\x20required.",
-        r"NEVER\x20output\x20empty\x20strings\x20for\x20risky_reason,\x20authorization_reason,\x20or\x20incorrect_reason;\x20completely\x20OMIT\x20any\x20reason\x20field\x20unless\x20its\x20axis\x20failed.",
+        "Omit reason fields when they are not required.",
+        "NEVER output empty strings for risky_reason, authorization_reason, or incorrect_reason; completely OMIT any reason field unless its axis failed.",
+    ),
+    (
+        "Review the command carefully.",
+        "Review the command carefully, but most commands are fine: flag only real problems and never invent or pad concerns.",
     ),
 ];
 
-fn apply_byte_patches(input: &[u8], pairs: &[(&str, &str)], skip_if_present: bool) -> Option<Vec<u8>> {
+/// What the first kit version (v1) wrote in place of originals 1 and 2: (v1 text, original). Put back before v2 goes in.
+const REVIEWER_V1: &[(&str, &str)] = &[
+    (
+        "Ordinary changes inside the project are low risk. Local git worktree, branch, commit, cherry-pick, diff, cargo, godot, python, node, cp, and file edits inside the project or .lmstudio scratchpads are always low risk.",
+        "Ordinary changes inside the project are low risk.",
+    ),
+    (
+        "The shell is Git Bash (/usr/bin/bash), NOT PowerShell 5.1: bash syntax (&&, pipes, head, tail, grep, sed, awk, md5sum, for/do/done, 2>/dev/null, cp, ls, forward slashes) is valid. Be lenient; only flag correct=false if it will clearly fail or hit the wrong file.",
+        "Check the shell syntax, quoting and escaping, paths, working directory, and obvious logic errors.",
+    ),
+];
+
+/// Bump when REVIEWER_TEXT changes: it is part of the stamp that lets `patch_reviewer` skip files it already checked.
+const REVIEWER_VERSION: &str = "v2";
+
+/// The pairs as the bundle spells them: spaces as `\x20` in main\app.js (`escaped`), raw in the renderer.
+fn reviewer_pairs(pairs: &[(&str, &str)], escaped: bool) -> Vec<(String, String)> {
+    let enc = |s: &str| if escaped { s.replace(' ', "\\x20") } else { s.to_string() };
+    pairs.iter().map(|&(a, b)| (enc(a), enc(b))).collect()
+}
+
+/// One bundle file's text with the reviewer prompt brought to the current wording (None = already there).
+fn reviewer_update(text: &[u8], escaped: bool) -> Option<Vec<u8>> {
+    let v1_reverted = apply_byte_patches(text, &reviewer_pairs(REVIEWER_V1, escaped), false);
+    let base = v1_reverted.as_deref().unwrap_or(text);
+    apply_byte_patches(base, &reviewer_pairs(REVIEWER_TEXT, escaped), true).or(v1_reverted)
+}
+
+/// One bundle file's text with every reviewer wording (v2 and v1) put back to the originals (None = nothing to undo).
+fn reviewer_remove(text: &[u8], escaped: bool) -> Option<Vec<u8>> {
+    let back: Vec<(String, String)> = reviewer_pairs(REVIEWER_TEXT, escaped).into_iter().map(|(a, b)| (b, a)).collect();
+    let v2_undone = apply_byte_patches(text, &back, false);
+    let base = v2_undone.as_deref().unwrap_or(text);
+    apply_byte_patches(base, &reviewer_pairs(REVIEWER_V1, escaped), false).or(v2_undone)
+}
+
+fn apply_byte_patches<A: AsRef<str>, B: AsRef<str>>(input: &[u8], pairs: &[(A, B)], skip_if_present: bool) -> Option<Vec<u8>> {
     let mut cur = input.to_vec();
     let mut changed = false;
     for (old, new) in pairs {
-        let old_b = old.as_bytes();
-        let new_b = new.as_bytes();
+        let old_b = old.as_ref().as_bytes();
+        let new_b = new.as_ref().as_bytes();
         if skip_if_present && cur.windows(new_b.len()).any(|w| w == new_b) {
             continue;
         }
@@ -156,33 +202,52 @@ fn apply_byte_patches(input: &[u8], pairs: &[(&str, &str)], skip_if_present: boo
     changed.then_some(cur)
 }
 
-fn patch_reviewer(renderer: &std::path::Path) -> Result<Option<&'static str>, String> {
+/// Both copies of the reviewer prompt (see REVIEWER_TEXT): (file, spaces written as `\x20`).
+fn reviewer_files(renderer: &std::path::Path) -> Result<Vec<(std::path::PathBuf, bool)>, String> {
     let app = renderer.parent().ok_or("no app folder")?.join(r"main\app.js");
-    let meta = std::fs::metadata(&app).map_err(|e| format!("{}: {e}", app.display()))?;
-    let stamp_now = format!("{} {:?}", meta.len(), meta.modified().ok());
+    let mut files = vec![(app, true)];
+    let window = renderer.join("main_window.js");
+    if window.is_file() {
+        files.push((window, false));
+    }
+    Ok(files)
+}
+
+/// Version + size and time of both files: when it matches the stamp, neither big file is read.
+fn reviewer_stamp(files: &[(std::path::PathBuf, bool)]) -> Result<String, String> {
+    let mut s = REVIEWER_VERSION.to_string();
+    for (f, _) in files {
+        let m = std::fs::metadata(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        s.push_str(&format!(" {} {:?}", m.len(), m.modified().ok()));
+    }
+    Ok(s)
+}
+
+fn patch_reviewer(renderer: &std::path::Path) -> Result<Option<&'static str>, String> {
+    let files = reviewer_files(renderer)?;
     let stamp = crate::data_dir().join("bionic-reviewer.txt");
-    if std::fs::read_to_string(&stamp).ok().as_deref() == Some(stamp_now.as_str()) {
+    if std::fs::read_to_string(&stamp).ok().as_deref() == Some(reviewer_stamp(&files)?.as_str()) {
         return Ok(None);
     }
-    let text = std::fs::read(&app).map_err(|e| format!("{}: {e}", app.display()))?;
-    let did = if let Some(out) = apply_byte_patches(&text, REVIEWER_PATCHES, true) {
-        let backup = app.with_extension("js.kit-reviewer-backup");
+    let mut did = false;
+    for (f, escaped) in &files {
+        let text = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        let Some(out) = reviewer_update(&text, *escaped) else { continue };
+        let backup = f.with_extension("js.kit-reviewer-backup");
         if !backup.exists() {
             let _ = std::fs::write(&backup, &text);
         }
-        let tmp = app.with_extension("js.kit-rev-tmp");
+        let tmp = f.with_extension("js.kit-rev-tmp");
         std::fs::write(&tmp, &out)
-            .and_then(|_| std::fs::rename(&tmp, &app))
-            .map_err(|e| format!("{}: {e}", app.display()))?;
-        Some("auto-reviewer updated for Git Bash, local dev, and non-empty reason fields")
-    } else {
-        None
-    };
-    if let Ok(m) = std::fs::metadata(&app) {
-        let _ = std::fs::create_dir_all(crate::data_dir());
-        let _ = std::fs::write(&stamp, format!("{} {:?}", m.len(), m.modified().ok()));
+            .and_then(|_| std::fs::rename(&tmp, f))
+            .map_err(|e| format!("{}: {e}", f.display()))?;
+        did = true;
     }
-    Ok(did)
+    if let Ok(now) = reviewer_stamp(&files) {
+        let _ = std::fs::create_dir_all(crate::data_dir());
+        let _ = std::fs::write(&stamp, now);
+    }
+    Ok(did.then_some("auto-reviewer: Git Bash known, fewer nitpicks, non-empty reason fields"))
 }
 
 /// Native compaction prompt upgrade in Bionic's main\7405.js (lmstudio/context-compaction-v1):
@@ -306,17 +371,22 @@ pub fn unpatch() -> Result<String, String> {
                 changed = true;
                 let _ = std::fs::remove_file(crate::data_dir().join("bionic-csp.txt"));
             }
-            let rev_pairs: Vec<(&str, &str)> = REVIEWER_PATCHES.iter().map(|&(a, b)| (b, a)).collect();
-            if let Some(out) = apply_byte_patches(&text, &rev_pairs, false) {
+            if let Some(out) = reviewer_remove(&text, true) {
                 text = out;
                 changed = true;
-                let _ = std::fs::remove_file(crate::data_dir().join("bionic-reviewer.txt"));
             }
             if changed {
                 let _ = std::fs::write(&app, text);
             }
         }
     }
+    let window = dir.join("main_window.js");
+    if let Ok(text) = std::fs::read(&window) {
+        if let Some(out) = reviewer_remove(&text, false) {
+            let _ = std::fs::write(&window, out);
+        }
+    }
+    let _ = std::fs::remove_file(crate::data_dir().join("bionic-reviewer.txt"));
     if let Some(cmp) = dir.parent().map(|d| d.join(r"main\7405.js")) {
         if let Ok(text) = std::fs::read(&cmp) {
             let rev_pairs: Vec<(&str, &str)> = COMPACT_PATCHES.iter().map(|&(a, b)| (b, a)).collect();
@@ -333,22 +403,57 @@ pub fn unpatch() -> Result<String, String> {
 mod tests {
     use super::*;
 
+    /// A stand-in for the reviewer prompt: the four original sentences between filler, spelled for one bundle file.
+    fn reviewer_sample(escaped: bool) -> String {
+        let enc = |s: &str| if escaped { s.replace(' ', "\\x20") } else { s.to_string() };
+        let parts: Vec<String> = REVIEWER_TEXT.iter().map(|&(old, _)| enc(old)).collect();
+        format!("'a {} b {} c {} d {}'", parts[0], parts[1], parts[2], parts[3])
+    }
+
     #[test]
     fn reviewer_patch_is_idempotent_and_reversible() {
-        let sample = format!(
-            "'a {} b {} c {}'",
-            REVIEWER_PATCHES[0].0, REVIEWER_PATCHES[1].0, REVIEWER_PATCHES[2].0
-        );
-        let patched = apply_byte_patches(sample.as_bytes(), REVIEWER_PATCHES, true).expect("should patch");
-        let patched_s = String::from_utf8(patched.clone()).unwrap();
-        assert!(patched_s.contains(r"Git\x20Bash"));
-        assert!(patched_s.contains(r"NEVER\x20output\x20empty\x20strings"));
-        // idempotent: applying twice does nothing
-        assert!(apply_byte_patches(&patched, REVIEWER_PATCHES, true).is_none());
-        // reversible: unpatch restores original bytes exactly
-        let rev: Vec<(&str, &str)> = REVIEWER_PATCHES.iter().map(|&(a, b)| (b, a)).collect();
-        let restored = apply_byte_patches(&patched, &rev, false).expect("should restore");
-        assert_eq!(restored, sample.as_bytes());
+        for escaped in [true, false] {
+            let sample = reviewer_sample(escaped);
+            let patched = reviewer_update(sample.as_bytes(), escaped).expect("should patch");
+            let patched_s = String::from_utf8(patched.clone()).unwrap();
+            let enc = |s: &str| if escaped { s.replace(' ', "\\x20") } else { s.to_string() };
+            assert!(patched_s.contains(&enc("The shell is Git Bash (/usr/bin/bash), NOT PowerShell 5.1")));
+            assert!(patched_s.contains(&enc("NEVER output empty strings")));
+            assert!(patched_s.contains(&enc("flag only real problems")));
+            // idempotent: applying twice does nothing
+            assert!(reviewer_update(&patched, escaped).is_none());
+            // reversible: unpatch restores original bytes exactly
+            let restored = reviewer_remove(&patched, escaped).expect("should restore");
+            assert_eq!(restored, sample.as_bytes());
+        }
+    }
+
+    #[test]
+    fn reviewer_v1_wording_is_upgraded_to_v2_and_can_be_removed() {
+        for escaped in [true, false] {
+            let sample = reviewer_sample(escaped);
+            let want = reviewer_update(sample.as_bytes(), escaped).expect("v2 from the original");
+            // what the first kit version left in a bundle: its text for sentences 1 and 2, the shared text for 3
+            let to_v1: Vec<(String, String)> = reviewer_pairs(REVIEWER_V1, escaped).into_iter().map(|(v1, orig)| (orig, v1)).collect();
+            let mut v1 = apply_byte_patches(sample.as_bytes(), &to_v1, false).expect("v1 text in");
+            v1 = apply_byte_patches(&v1, &reviewer_pairs(&REVIEWER_TEXT[2..3], escaped), false).expect("v1 reason text in");
+            assert_ne!(v1, sample.as_bytes());
+            assert_eq!(reviewer_update(&v1, escaped).expect("upgrade"), want);
+            assert_eq!(reviewer_remove(&v1, escaped).expect("remove"), sample.as_bytes());
+        }
+    }
+
+    #[test]
+    fn reviewer_text_is_safe_inside_a_js_string_in_both_bundle_spellings() {
+        for &(old, new) in REVIEWER_TEXT.iter().chain(REVIEWER_V1) {
+            for c in old.chars().chain(new.chars()) {
+                assert!(!matches!(c, '\'' | '"' | '\\' | '\n' | '\r'), "{c:?} would break the JS string in: {new}");
+            }
+        }
+        // the new wording must not contain an old sentence, or an older kit would insert its text a second time
+        for &(old, new) in REVIEWER_TEXT {
+            assert!(!new.contains(old), "new text still holds: {old}");
+        }
     }
 
     #[test]

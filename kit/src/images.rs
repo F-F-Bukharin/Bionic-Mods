@@ -255,6 +255,32 @@ fn running_toolhelp(exe: &str) -> Option<bool> {
     }
 }
 
+/// The ids of every process named `exe`, into `out` (cleared first; the caller reuses it). One snapshot, about a
+/// millisecond, no allocation once `out` has room. False if the process list can't be read.
+pub(crate) fn pids_of(exe: &str, out: &mut Vec<u32>) -> bool {
+    const TH32CS_SNAPPROCESS: u32 = 2;
+    out.clear();
+    // SAFETY: as in running_toolhelp: a zero-initialised PROCESSENTRY32W with its size set, the snapshot closed once.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == -1 {
+            return false;
+        }
+        let mut e: ProcEntry = std::mem::zeroed();
+        e.size = std::mem::size_of::<ProcEntry>() as u32;
+        let mut ok = Process32FirstW(snap, &mut e) != 0;
+        let first = ok;
+        while ok {
+            if wide_name_is(&e.exe, exe) {
+                out.push(e.pid);
+            }
+            ok = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+        first
+    }
+}
+
 /// Whether the NUL-terminated UTF-16 `w` is `name`, ignoring ASCII case (what tasklist's
 /// IMAGENAME filter does for the names this file asks about).
 fn wide_name_is(w: &[u16], name: &str) -> bool {
@@ -387,12 +413,40 @@ fn foreground_exe(buf: &mut [u16; 260]) -> Option<&[u16]> {
     }
 }
 
+/// The default foreground apps whose QUNS_BUSY (2) is not a game (KIT_BASALT_FS_EXEMPT replaces it, `..._EXTRA` adds
+/// to it). Windows reports 2 for any maximized or fullscreen window of some desktop apps (Claude's, a terminal, an
+/// editor), which made the gate refuse to start Basalt.
+pub(crate) const FS_EXEMPT: &str = "bionic.exe,lm studio.exe,claude.exe,code.exe,explorer.exe,discord.exe,zen.exe,firefox.exe,chrome.exe,msedge.exe,brave.exe,opera.exe,vivaldi.exe,windowsterminal.exe,powershell.exe,pwsh.exe,conhost.exe";
+
+/// Of the listed apps, the ones whose D3D fullscreen (3) is not a game either, as before: Bionic and the browsers (a
+/// fullscreen video). Any other app in D3D fullscreen blocks, listed or not.
+const D3D_EXEMPT: [&str; 8] = ["bionic.exe", "chrome.exe", "msedge.exe", "firefox.exe", "zen.exe", "brave.exe", "opera.exe", "vivaldi.exe"];
+
+/// The exempt list from KIT_BASALT_FS_EXEMPT (`base`: None = FS_EXEMPT, "0" = none) and KIT_BASALT_FS_EXEMPT_EXTRA
+/// (`extra`, comma-separated exe names), lowercase, without blanks or repeats.
+pub(crate) fn fs_exempt_list(base: Option<&str>, extra: Option<&str>) -> Vec<String> {
+    let base = match base.map(str::trim) {
+        Some("0") => "",
+        Some(b) if !b.is_empty() => b,
+        _ => FS_EXEMPT,
+    };
+    let mut out: Vec<String> = Vec::new();
+    for n in base.split(',').chain(extra.unwrap_or_default().split(',')).map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
 /// Whether a fullscreen state keeps a model out of VRAM, from what is seen: `state` is `user_state()`, `fg` the
-/// foreground process's file name. QUNS_BUSY (2) and D3D fullscreen (3) owned by a listed process (Bionic itself in
-/// fullscreen, a browser playing a video) don't count; presentation mode (4) always does.
+/// foreground process's file name (any case). QUNS_BUSY (2) owned by a listed process doesn't count; D3D fullscreen
+/// (3) doesn't count only for a listed Bionic or browser (D3D_EXEMPT); presentation mode (4) always does.
 pub(crate) fn fullscreen_blocks(state: Option<i32>, fg: Option<&[u16]>, exempt: &[String]) -> bool {
+    let listed = |only_d3d: bool| fg.is_some_and(|f| exempt.iter().any(|e| (!only_d3d || D3D_EXEMPT.contains(&e.as_str())) && wide_name_is_exact(f, e)));
     match state {
-        Some(2 | 3) => !fg.is_some_and(|f| exempt.iter().any(|e| wide_name_is_exact(f, e))),
+        Some(2) => !listed(false),
+        Some(3) => !listed(true),
         Some(4) => true,
         _ => false,
     }
@@ -2238,6 +2292,13 @@ pub fn serve() {
         let meter_path = dir.join("tokens.json");
         let mut meter = crate::meter::Meter::load(std::fs::read_to_string(&meter_path).ok().as_deref(), crate::meter::day_of(&crate::sys::local_time()));
         let (mut slog, mut bport, mut btps) = (None::<std::path::PathBuf>, None::<u16>, 0.0f32);
+        // The gate (`kit --basalt`, its own process): what Bionic's external Basalt entry will run, known while Basalt
+        // is stopped too, so the panel shows that backend's slots instead of nothing. `gate_part` is its piece of
+        // gpu.js ("" = no gate, or a llama.cpp model is loaded and wins), `gname` Bionic's name for the entry (cached
+        // per gate model, re-read every minute), `ceiling` Basalt's elastic KV pool as last seen running.
+        // KIT_AGENTS_FIXED=1: no gate poll, and gpu.js says "fixed" so the panel keeps its old fixed numbers.
+        let (fixed, gport) = (crate::agents::agents_fixed(), crate::basalt::gate_port());
+        let (mut gate_part, mut last_gate_part, mut gname, mut ceiling) = (String::new(), String::new(), None::<(String, String)>, 0u64);
         for tick in 0u32.. {
             std::thread::sleep(Duration::from_secs(1));
             if tick % 5 == 0 {
@@ -2245,6 +2306,21 @@ pub fn serve() {
                 // Basalt that stops answering sends the poll back to Bionic's server (port() asks /props, kept 2-3 s)
                 model = watch.poll(crate::agents::port());
                 bport = crate::basalt::port().filter(|_| model.as_ref().is_some_and(|m| m.basalt.is_some()));
+                if let Some(c) = model.as_ref().and_then(|m| m.basalt.as_ref()).map(|b| b.kv.ceiling).filter(|&c| c > 0) {
+                    ceiling = c;
+                }
+                // one quick GET on the same 5 s beat, skipped while a llama.cpp model is loaded (a closed port refuses at once)
+                let llama = model.as_ref().is_some_and(|m| !m.id.is_empty() && m.basalt.is_none());
+                gate_part = match (!fixed && !llama).then(|| crate::basalt::gate_status(gport)).flatten() {
+                    Some(g) => {
+                        if tick % 60 == 0 || gname.as_ref().is_none_or(|n| n.0 != g.model) {
+                            gname = Some((g.model.clone(), crate::agents::external_name(gport, &g.model).unwrap_or_default()));
+                        }
+                        let lead = crate::basalt::switch().is_none_or(|s| s.lead);
+                        crate::agents::gate_js(&g, gname.as_ref().map_or("", |n| n.1.as_str()), ceiling, lead)
+                    }
+                    None => String::new(),
+                };
             }
             let (tps, slots) = crate::agents::read_gpu_tps();
             let tokens = if tps > 0.1 { crate::agents::read_lead_slot_tokens() } else { 0 };
@@ -2281,7 +2357,7 @@ pub fn serve() {
             }
             let key = ((tps * 10.0).round() as u32, slots, tokens / 512, (btps * 10.0).round() as u32, meter.today);
             let busy = tps > 0.1 || btps > 0.1;
-            if key != last_key || model != last_model || (busy && last_write.elapsed() >= Duration::from_secs(4)) || last_write.elapsed() >= Duration::from_secs(15) {
+            if key != last_key || model != last_model || gate_part != last_gate_part || (busy && last_write.elapsed() >= Duration::from_secs(4)) || last_write.elapsed() >= Duration::from_secs(15) {
                 let _ = std::fs::create_dir_all(&dir);
                 let (id, parallel, pool) = match &model {
                     Some(m) => (json::quote(&m.id), m.parallel, m.pool),
@@ -2290,7 +2366,7 @@ pub fn serve() {
                 // a Basalt server adds its engine, context, KV pool and lead flag (empty for llama.cpp)
                 let extra = model.as_ref().map(crate::agents::gpu_js_extra).unwrap_or_default();
                 let body = format!(
-                    "window.__kitGpu = {{\"tps\":{:.1},\"slots\":{},\"tokens\":{},\"updated\":{},\"loadedModel\":{},\"parallel\":{},\"pool\":{},\"btps\":{:.1},\"today\":{}{}}};\n",
+                    "window.__kitGpu = {{\"tps\":{:.1},\"slots\":{},\"tokens\":{},\"updated\":{},\"loadedModel\":{},\"parallel\":{},\"pool\":{},\"btps\":{:.1},\"today\":{}{}{}{}}};\n",
                     tps,
                     slots,
                     tokens,
@@ -2300,9 +2376,12 @@ pub fn serve() {
                     pool,
                     btps,
                     meter.today,
-                    extra
+                    extra,
+                    gate_part,
+                    if fixed { ",\"fixed\":true" } else { "" }
                 );
                 let _ = write_atomic(&path, body.as_bytes());
+                last_gate_part.clone_from(&gate_part);
                 last_key = key;
                 last_model.clone_from(&model); // only when a file is written, not on every tick
                 last_write = Instant::now();
@@ -2741,6 +2820,32 @@ mod tests {
         assert!(fullscreen_blocks(Some(2), Some(&bionic), &[]), "an empty list is the old rule");
         assert!(!fullscreen_blocks(Some(1), Some(&game), &ex) && !fullscreen_blocks(None, None, &ex));
         let _ = game_has_screen(&ex); // must not crash without an interactive session
+    }
+
+    #[test]
+    fn the_default_exempt_list_covers_desktop_apps_for_state_2_only() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let ex = fs_exempt_list(None, None);
+        // Windows says QUNS_BUSY while these are maximized in front: not a game, any case
+        for exe in ["claude.exe", "Claude.exe", "CLAUDE.EXE", "Bionic.exe", "LM Studio.exe", "Code.exe", "explorer.exe", "Discord.exe", "zen.exe", "Firefox.exe", "chrome.exe", "msedge.exe", "brave.exe", "opera.exe", "WindowsTerminal.exe", "powershell.exe", "conhost.exe"] {
+            assert!(!fullscreen_blocks(Some(2), Some(&w(exe)), &ex), "{exe} in state 2");
+        }
+        // a game still blocks; so does an unknown foreground
+        assert!(fullscreen_blocks(Some(2), Some(&w("eldenring.exe")), &ex));
+        assert!(fullscreen_blocks(Some(2), None, &ex));
+        // D3D exclusive fullscreen: only Bionic and the browsers stay exempt (as before); the new desktop apps block
+        assert!(fullscreen_blocks(Some(3), Some(&w("claude.exe")), &ex) && fullscreen_blocks(Some(3), Some(&w("Code.exe")), &ex));
+        assert!(!fullscreen_blocks(Some(3), Some(&w("Chrome.exe")), &ex) && !fullscreen_blocks(Some(3), Some(&w("bionic.exe")), &ex));
+        // presentation mode: always
+        assert!(fullscreen_blocks(Some(4), Some(&w("claude.exe")), &ex));
+        // KIT_BASALT_FS_EXEMPT_EXTRA adds (trimmed, lowercased, no repeats); KIT_BASALT_FS_EXEMPT replaces or ("0") empties
+        let more = fs_exempt_list(None, Some(" Obsidian.exe , claude.exe,,"));
+        assert_eq!(more.len(), ex.len() + 1);
+        assert!(!fullscreen_blocks(Some(2), Some(&w("obsidian.EXE")), &more));
+        assert_eq!(fs_exempt_list(Some("a.exe,B.exe"), Some("c.exe")), ["a.exe", "b.exe", "c.exe"]);
+        assert_eq!(fs_exempt_list(Some("0"), None), Vec::<String>::new());
+        assert_eq!(fs_exempt_list(Some("0"), Some("x.exe")), ["x.exe"]);
+        assert_eq!(fs_exempt_list(Some(""), None), ex);
     }
 
     #[test]

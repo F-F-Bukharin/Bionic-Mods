@@ -208,6 +208,24 @@ fn clixml(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// Physical RAM free now (GlobalMemoryStatusEx's ullAvailPhys), in MiB; None if Windows doesn't say.
+pub fn avail_ram_mib() -> Option<u64> {
+    let mut m = MemStatus { len: std::mem::size_of::<MemStatus>() as u32, ..Default::default() };
+    // SAFETY: `m` is a correctly sized MEMORYSTATUSEX with its length set.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.avail_phys >> 20)
+}
+
+/// Free VRAM of the first GPU in MiB, from nvidia-smi (one short process, ~0.1-0.3 s: for a start, not a loop);
+/// None without nvidia-smi or a number.
+pub fn free_vram_mib() -> Option<u64> {
+    let o = exec("nvidia-smi", &["--query-gpu=memory.free", "--format=csv,noheader,nounits"], None, Duration::from_secs(5)).ok()?;
+    parse_first_number(&String::from_utf8_lossy(&o.stdout))
+}
+
+fn parse_first_number(s: &str) -> Option<u64> {
+    s.lines().next()?.trim().parse().ok()
+}
+
 fn gb(n: u64) -> String {
     format!("{:.1}", n as f64 / (1u64 << 30) as f64)
 }
@@ -314,6 +332,15 @@ pub fn pc() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvidia_smi_free_vram_parses() {
+        assert_eq!(parse_first_number("15177\r\n"), Some(15177));
+        assert_eq!(parse_first_number(" 801 \n12000\n"), Some(801), "the first GPU");
+        assert_eq!(parse_first_number("[N/A]\n"), None);
+        assert_eq!(parse_first_number(""), None);
+        assert!(avail_ram_mib().is_some_and(|m| m > 0));
+    }
 
     #[test]
     fn base64_matches_known_values() {

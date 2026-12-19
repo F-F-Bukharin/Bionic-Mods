@@ -1,0 +1,14 @@
+{
+  "app.js": {
+    "before_sha256": "7bdbf7c6e9c6e304e3b6ab59f56395344a2ac15707dc4140152401d66c19e066",
+    "before_size": 23656440,
+    "fixed_sha256": "e4f2cd4f36252fae7c7ac907e7c302ede3f3a8adca227ac4cb2003910d4404dc",
+    "fixed_size": 23657654
+  },
+  "main_window.js": {
+    "before_sha256": "09e5be2b6b5a997376351c953e46ef06358ad5878220491d59e7dd5cc0e899ea",
+    "before_size": 8524915,
+    "fixed_sha256": "5f27da7d28ab53754ea20abcc4e2db1f961a608c2fd5339be000db83ed2dab4c",
+    "fixed_size": 8526151
+  }
+}

@@ -32,7 +32,15 @@
 #kit-agents-panel .kit-body { position: absolute; inset: 0; overflow-y: auto; padding: 14px 16px 24px; }
 #kit-agents-panel .kit-grip { position: absolute; left: -3px; top: 0; bottom: 0; width: 7px; cursor: ew-resize; z-index: 2; }
 #kit-agents-panel .kit-grip:hover, #kit-agents-panel .kit-grip.kit-drag { background: rgba(245,179,1,.35); }
-#kit-agents-panel .kit-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+#kit-agents-panel .kit-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; row-gap: 6px; margin-bottom: 4px; }
+#kit-agents-panel .kit-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 6px; margin-bottom: 8px; }
+#kit-agents-panel .kit-chip { display: flex; align-items: center; gap: 6px; min-width: 0; background: #1c1c1c; border: 1px solid #262626; border-radius: 8px; padding: 5px 7px; font-size: 12px; }
+#kit-agents-panel .kit-chip.kit-off { opacity: .5; }
+#kit-agents-panel .kit-chip .kit-av { width: 16px; height: 16px; }
+#kit-agents-panel .kit-chip b { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#kit-agents-panel .kit-chip .kit-cx { flex: none; color: #71717a; font-size: 11px; font-variant-numeric: tabular-nums; }
+#kit-agents-panel .kit-card.kit-dense { padding: 7px 10px; margin-bottom: 6px; }
+#kit-agents-panel .kit-card.kit-dense .kit-meta { margin: 4px 0 4px 30px; }
 #kit-agents-panel .kit-head b { font-size: 15px; }
 #kit-agents-panel .kit-tps { margin-left: 6px; padding: 1px 8px; border-radius: 99px; background: rgba(251,191,36,.12); color: #fbbf24; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
 #kit-agents-panel .kit-count { margin-left: auto; padding: 1px 8px; border-radius: 99px; background: rgba(251,191,36,.12); color: #fbbf24; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -239,16 +247,81 @@
     brandStyle.textContent = logoCss(b);
     btnImg.src = b.logo;
   }
-  // What kit says is loaded (agents\gpu.js: loadedModel '' = nothing, parallel = slots, pool = shared KV tokens), or null
-  // when it hasn't said lately (an older kit, or gone: it rewrites the file at least every 15 s). Then the panel assumes
-  // the old 4 slots / 131k and a loaded model.
+  // What kit says is loaded (agents\gpu.js: loadedModel '' = nothing, null = the server didn't answer, parallel = slots,
+  // pool = shared KV tokens, `gate` = the backend `kit --basalt` serves), or null when it hasn't said lately (an older
+  // kit, or gone: it rewrites the file at least every 15 s).
   const MODEL_FRESH = 45000;
-  const modelInfo = () => (gpu && typeof gpu.loadedModel === 'string' && Date.now() - (gpu.updated || 0) < MODEL_FRESH) ? gpu : null;
-  // The brand follows the loaded model; with none loaded (or kit silent) it stays on the last run's model, else as it was.
-  function syncBrand() {
+  const modelInfo = () => (gpu && (typeof gpu.loadedModel === 'string' || gpu.gate || gpu.fixed) && Date.now() - (gpu.updated || 0) < MODEL_FRESH) ? gpu : null;
+  // What the panel says about the model, from gpu.js alone, so any model (a new hub entry, a new external one) works
+  // without a code change:
+  //  live - a model is loaded: llama.cpp (slots and pool from the server) or Basalt (engine 'basalt': /props, /metrics)
+  //  gate - nothing loaded, but `kit --basalt` answers: the backend Bionic's external entry starts on its first prompt
+  //  none - kit says nothing is loaded, or doesn't know: no numbers and no made-up cards
+  //  old  - KIT_AGENTS_FIXED=1 (kit writes "fixed"): the old fixed numbers, 4 slots / 131k when the model's aren't known
+  // grey = known not to be ready; spin = it is starting; slots / pool / share 0 = not known (shown as "—").
+  const PHASE = { stopped: 'stopped (starts on first prompt)', starting: 'starting…', stopping: 'stopping…', running: 'ready', ready: 'ready' };
+  const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  const kOf = t => Math.round(t / 1024) + 'k';
+  function describe(mi) {
+    const g = mi && mi.gate && typeof mi.gate === 'object' ? mi.gate : null;
+    if (mi && mi.fixed) {
+      const slots = mi.parallel > 0 ? mi.parallel : 4, pool = mi.pool > 0 ? mi.pool : 131072, basalt = mi.engine === 'basalt';
+      // as before: loadedModel null (server silent) = not known, so a loaded model is assumed and nothing is claimed
+      return {
+        kind: 'old', grey: mi.loadedModel === '', spin: false, slots, pool, basalt, lead: !(basalt && mi.lead === false),
+        helpers: basalt && mi.helpers >= 0 ? mi.helpers : Math.max(0, slots - 1),
+        shareK: basalt && mi.cap > 0 ? kOf(mi.cap) : Math.max(1, Math.floor(pool / slots / 1024)) + 'k',
+        line: typeof mi.loadedModel !== 'string' ? '' : !mi.loadedModel ? 'No model loaded'
+          : basalt ? `${esc(mi.label || mi.loadedModel)} · Basalt · ${plural(slots, 'slot')} · ${kOf(mi.ctx || pool)}`
+          : `${esc(mi.loadedModel)} · ${plural(slots, 'slot')} · ${Math.max(1, Math.round(pool / 1024))}k pool`,
+        brandId: mi.loadedModel || null,
+      };
+    }
+    const slotsTxt = n => n > 0 ? plural(n, 'slot') : 'slots —';
+    if (mi && mi.loadedModel) {
+      const basalt = mi.engine === 'basalt', slots = mi.parallel > 0 ? mi.parallel : 0, pool = mi.pool > 0 ? mi.pool : 0;
+      const share = basalt && mi.cap > 0 ? mi.cap : slots > 0 && pool > 0 ? pool / slots : 0;
+      const name = basalt ? (g && g.name) || mi.label || mi.loadedModel : mi.loadedModel;
+      return {
+        kind: 'live', grey: false, spin: false, slots, pool, basalt, lead: !(basalt && mi.lead === false),
+        helpers: basalt && mi.helpers >= 0 ? mi.helpers : Math.max(0, slots - 1),
+        shareK: share > 0 ? (basalt ? kOf(share) : Math.max(1, Math.floor(share / 1024)) + 'k') : '—',
+        line: basalt ? `${esc(name)} · Basalt · ${slotsTxt(slots)} · ${mi.ctx || pool ? kOf(mi.ctx || pool) : 'context —'}`
+          : `${esc(name)} · ${slotsTxt(slots)} · ${pool ? Math.max(1, Math.round(pool / 1024)) + 'k pool' : 'pool —'}`,
+        brandId: basalt ? [g && g.name, mi.label, mi.loadedModel].filter(Boolean).join(' ') : mi.loadedModel,
+      };
+    }
+    if (g) {
+      const ready = g.phase === 'running' || g.phase === 'ready', slots = g.slots > 0 ? g.slots : 0;
+      return {
+        kind: 'gate', grey: !ready && g.phase !== 'starting', spin: g.phase === 'starting', slots, pool: g.pool > 0 ? g.pool : 0, basalt: true,
+        lead: g.lead !== false, helpers: g.helpers > 0 ? g.helpers : 0, shareK: g.cap > 0 ? kOf(g.cap) : '—', phase: g.phase,
+        line: `${esc(g.name || g.label || g.model || 'Basalt')} · Basalt · ${slotsTxt(slots)} · ${esc(PHASE[g.phase] || g.phase)}`,
+        brandId: [g.name, g.label, g.model].filter(Boolean).join(' '),
+      };
+    }
+    // kit says none is loaded (''): grey and neutral; not known (server silent, or no gpu.js): neither grey nor claimed
+    const none = !!mi && mi.loadedModel === '';
+    return {
+      kind: 'none', grey: none, spin: false, slots: 0, pool: 0, basalt: false, lead: true, helpers: 0, shareK: '—',
+      line: none ? 'No model loaded' : mi ? 'Model server not answering' : '', brandId: none ? '' : null,
+    };
+  }
+  // describe() of the gpu.js read last: recomputed only when a new file was read or it went stale
+  let capFor = undefined, capMemo = null;
+  const capNow = () => {
     const mi = modelInfo();
-    const id = mi && mi.loadedModel ? mi.loadedModel : data && data.model;
-    if (id) setBrand(id);
+    if (mi !== capFor || !capMemo) { capFor = mi; capMemo = describe(mi); }
+    return capMemo;
+  };
+  // The brand follows what kit says the model is (the gate's backend too); with nothing loaded it is neutral. With
+  // kit silent (or the server not answering) it stays on the last run's model, else as it was.
+  function syncBrand() {
+    const id = capNow().brandId;
+    if (id !== null && id !== undefined) return setBrand(id);
+    const mi = modelInfo();
+    const old = mi && mi.loadedModel ? mi.loadedModel : data && data.model;
+    if (old) setBrand(old);
   }
 
   const panel = document.createElement('div');
@@ -397,9 +470,9 @@
       document.body.appendChild(btn);
     }
     if (!panel.isConnected) document.body.appendChild(panel);
-    const mi = modelInfo(), grey = !!mi && !mi.loadedModel; // kit says no model is loaded
+    const cap = capNow(), grey = cap.grey && !cap.spin; // kit says no model is ready (a starting one spins instead)
     btn.classList.toggle('kit-grey', grey);
-    btn.classList.toggle('kit-spin', working() && !grey);
+    btn.classList.toggle('kit-spin', (working() && !grey) || cap.spin);
     // the question dot: only for a recent run whose results the coordinator hasn't collected yet
     const fresh = data && !data.collected && Date.now() - (data.updated || 0) < 15 * 60 * 1000;
     btn.classList.toggle('kit-ask', !!(fresh && data.agents && data.agents.some(a => kind(a.status) === 'ask')));
@@ -459,9 +532,9 @@
     return { active, streaming, tps, shownTps: active ? (tps > 1 ? tps : leadLastTps) : 0, ctxK };
   }
 
-  // One card for the Lead (main chat) and one per helper slot: the loaded model's slots minus the Lead's (4 / 131k
-  // when kit hasn't said, see modelInfo). A logo that spins = working; in colour and still = the model is loaded and
-  // that slot idle; grey = no model loaded (or the run on the card belongs to another model).
+  // One card for the Lead (main chat) and one per helper slot: the model's slots minus the Lead's (see describe: none
+  // when nothing is known, only the run's own cards then). A logo that spins = working or starting; in colour and still
+  // = the model is loaded and that slot idle; grey = no model loaded / Basalt stopped (or the run belongs to another model).
   function render() {
     place();
     if (!open || !onChat) { lastHtml = ''; return; }
@@ -477,22 +550,22 @@
     const lead = sampleLead(now);
     const elapsed = data ? Math.round(((data.active ? now : data.updated) - data.started) / 1000) : 0;
     elapsedNow = elapsed;
-    // slots, shared KV pool and loaded state from the model server (via kit); the old constants when it hasn't said
-    const mi = modelInfo();
-    const loaded = !mi || !!mi.loadedModel;
-    const slots = mi && mi.parallel > 0 ? mi.parallel : 4;
-    const poolTok = mi && mi.pool > 0 ? mi.pool : 131072;
-    const poolMax = Math.max(1, Math.round(poolTok / 1024)); // k tokens
-    // a Basalt server (kit says engine 'basalt'): an elastic pool, every slot reaches the whole context (mi.ctx), and the
-    // lead chat keeps one slot unless kit was told it runs elsewhere (mi.lead false: every slot is a helper's). kit's own
-    // helper count (mi.helpers) and per-helper context (mi.cap) are shown, so the cards match what `agents` will start.
-    const basalt = !!mi && mi.engine === 'basalt';
-    const helperSlots = basalt && mi.helpers >= 0 ? mi.helpers : Math.max(0, slots - 1);
+    // slots, shared KV pool and state from the model server via kit (describe): the live model, else the gate's backend,
+    // else nothing (no numbers, no made-up cards). On Basalt every slot reaches the whole context, the lead chat keeps a
+    // slot unless it runs elsewhere, and kit's own helper count and per-helper context are shown, so the cards match
+    // what `agents` will start. KIT_AGENTS_FIXED=1: the old fixed numbers.
+    const mi = modelInfo(), cap = capNow(), old = cap.kind === 'old';
+    const loaded = !cap.grey; // ready, starting, or not known (then nothing is greyed)
+    const slots = cap.slots;
+    const poolTok = cap.pool;
+    const poolMax = poolTok > 0 ? Math.max(1, Math.round(poolTok / 1024)) : 0; // k tokens, 0 = not known
+    const basalt = cap.basalt;
+    const helperSlots = cap.helpers;
     // the run on the cards was made on another model than the one loaded now: those agents are gone
     const runOther = !!(data && mi && mi.loadedModel && data.model && String(data.model).toLowerCase() !== mi.loadedModel.toLowerCase());
     const runLoaded = loaded && !runOther;
     // an idle slot's share of the pool; a run's cards show the cap kit gave them
-    const shareK = basalt && mi.cap > 0 ? Math.round(mi.cap / 1024) + 'k' : Math.max(1, Math.floor(poolTok / slots / 1024)) + 'k';
+    const shareK = cap.shareK;
     const capK = data && data.ctxCap ? Math.round(data.ctxCap / 1024) + 'k' : shareK;
     const isStaleRun = stale();
     const runId = (data && data.run) || '';
@@ -523,6 +596,7 @@
         }
       }
     }
+    const runVisible = agents.some((a, i) => !cardHidden[i]);
     const busy = (data && data.active && !isStaleRun) ? agents.filter(a => kind(a.status) === 'work').length : 0;
     const totalBusy = busy + (lead.active ? 1 : 0);
     // Only count live helpers toward active KV pool when run is active; finished runs released their slots
@@ -558,12 +632,15 @@
     const leadCtxNum = lead.ctxK ? parseFloat(lead.ctxK) * (/m$/i.test(lead.ctxK) ? 1024 : 1) : 0;
     const helperK = tokens / 1000;
     // on Basalt its own count of the tokens the running requests hold is the truer figure when it is the larger
-    const poolK = Math.round(Math.max(helperK + leadCtxNum, basalt ? (mi.kvUsed || 0) / 1000 : 0));
-    const poolPct = Math.min(100, Math.round(poolK / poolMax * 100));
-    const leadPct = Math.min(100, (leadCtxNum / poolMax) * 100);
-    const helpPct = Math.min(Math.max(0, 100 - leadPct), (helperK / poolMax) * 100);
+    const poolK = Math.round(Math.max(helperK + leadCtxNum, basalt && mi ? (mi.kvUsed || 0) / 1000 : 0));
+    // a pool not known (nothing loaded, or Basalt not seen running yet): no percentages, no warnings
+    const poolDiv = poolMax || Infinity;
+    const poolPct = Math.min(100, Math.round(poolK / poolDiv * 100));
+    const leadPct = Math.min(100, (leadCtxNum / poolDiv) * 100);
+    const helpPct = Math.min(Math.max(0, 100 - leadPct), (helperK / poolDiv) * 100);
+    const poolTxt = poolMax ? `${poolMax}k` : '—';
     // "high" from 70% of the pool (92k of 131k), "compact!" from 88% (115k of 131k)
-    const poolHot = poolK >= poolMax * 115 / 131, poolWarn = poolK >= poolMax * 92 / 131;
+    const poolHot = !!poolMax && poolK >= poolMax * 115 / 131, poolWarn = !!poolMax && poolK >= poolMax * 92 / 131;
     const poolCls = poolHot ? ' kit-hot' : poolWarn ? ' kit-warn' : '';
     const poolLabel = poolHot ? 'Context · COMPACT!' : poolWarn ? 'Context · high' : 'Context';
     // Token counter beside Refresh: tok/s of every slot (Bionic's llama-server tg_3s + Basalt's live decode rate, both
@@ -574,37 +651,57 @@
     const today = gpu && now - (gpu.updated || 0) < 60000 && gpu.today >= 0 ? gpu.today : -1;
     const fmtTok = n => n < 1e3 ? String(n) : n < 1e6 ? (n / 1e3).toFixed(n < 1e4 ? 1 : 0) + 'k' : (n / 1e6).toFixed(n < 1e7 ? 1 : 0) + 'M';
     const countTip = `${tpsTip}${g && g.btps > 0 ? ` · Basalt: ${Math.round(g.btps)} tok/s` : ''}${today >= 0 ? ` · Today: ${today.toLocaleString()} tokens generated (finished requests)` : ''}`;
-    const counter = rateTps > 0 || today >= 0
-      ? `<span class="kit-count" title="${esc(countTip)}">${rateTps > 0 ? `⚡ ${Math.round(rateTps)} tok/s` : ''}${rateTps > 0 && today >= 0 ? ' · ' : ''}${today >= 0 ? `<i>${fmtTok(today)} today</i>` : ''}</span>`
+    // a rate that rounds to 0 is no rate: then just "N today"
+    const rateOn = Math.round(rateTps) > 0;
+    const counter = rateOn || today >= 0
+      ? `<span class="kit-count" title="${esc(countTip)}">${rateOn ? `⚡ ${Math.round(rateTps)} tok/s` : ''}${rateOn && today >= 0 ? ' · ' : ''}${today >= 0 ? `<i>${fmtTok(today)} today</i>` : ''}</span>`
       : '';
     const clearBtn = visibleTermCount > 0 ? `<button class="kit-clear" title="Clear all finished/stopped/failed cards">Clear finished</button>` : '';
-    let h =`<div class="kit-head"><span class="kit-q kit-logo${!loaded ? ' kit-grey' : working() || lead.active ? ' kit-spin' : ''}"></span><b>Agents</b><span style="color:#a1a1aa">${state}</span>${counter}<button class="kit-refresh" title="Reload live agent data and refresh speeds now">Refresh</button>${clearBtn}<button class="kit-compact" title="Ask Lead${brand.match ? ' ' + brand.name : ''} to write a compact handoff so you can open a fresh 0k chat">Compact</button><button class="kit-x" title="Close">×</button></div>`;
+    let h =`<div class="kit-head"><span class="kit-q kit-logo${cap.spin ? ' kit-spin' : !loaded ? ' kit-grey' : working() || lead.active ? ' kit-spin' : ''}"></span><b>Agents</b><span style="color:#a1a1aa">${state}</span>${counter}<button class="kit-refresh" title="Reload live agent data and refresh speeds now">Refresh</button>${clearBtn}<button class="kit-compact" title="Ask Lead${brand.match ? ' ' + brand.name : ''} to write a compact handoff so you can open a fresh 0k chat">Compact</button><button class="kit-x" title="Close">×</button></div>`;
     if (pingNote) h += `<div class="kit-pingnote">${esc(pingNote)}</div>`;
     // the model line: what is loaded (with its slots and pool), else the last run's model; the effort belongs to the run
     const subParts = [];
-    if (mi) subParts.push(!mi.loadedModel ? 'No model loaded'
-      : basalt ? `${esc(mi.label || mi.loadedModel)} · Basalt · ${slots} slot${slots === 1 ? '' : 's'} · ${Math.round((mi.ctx || poolTok) / 1024)}k`
-      : `${esc(mi.loadedModel)} · ${slots} slot${slots === 1 ? '' : 's'} · ${poolMax}k pool`);
-    if (data && (!mi || runOther || !mi.loadedModel)) subParts.push(mi ? `last run on ${esc(data.model)}` : esc(data.model));
-    if (data && data.effort && !runOther) subParts.push(`${esc({ none: 'no', off: 'no', low: 'low', high: 'medium', xhigh: 'high' }[data.effort] || data.effort)} reasoning`);
+    if (cap.line) subParts.push(cap.line);
+    if (old) {
+      if (data && (!mi || runOther || !mi.loadedModel)) subParts.push(mi ? `last run on ${esc(data.model)}` : esc(data.model));
+    } else if (data && data.model && (runOther || !mi || !mi.loadedModel) && runVisible) {
+      // the last run's model, only while its cards are on screen (no stale name over an empty panel)
+      subParts.push(`last run on ${esc(data.model)}`);
+    }
+    if (data && data.effort && !runOther && (old || runVisible || (mi && mi.loadedModel))) subParts.push(`${esc({ none: 'no', off: 'no', low: 'low', high: 'medium', xhigh: 'high' }[data.effort] || data.effort)} reasoning`);
     if (subParts.length) h += `<div class="kit-sub">${subParts.join(' · ')}</div>`;
     if (!data) h += `<div class="kit-sub">Waiting for the coordinator. Ask ${who()} to split a big job, or say "use the agents tool".</div>`;
-    h += `<div class="kit-stats"><div class="kit-stat"><span>Working</span><b>${totalBusy2} / ${Math.max(slots, totalBusy2)}</b></div><div class="kit-stat${poolCls}" title="Shared ${poolMax}k unified KV pool (live helpers + Lead)"><span>${poolLabel}</span><b>${Math.round(helperK)}k${lead.ctxK ? ` + ${esc(lead.ctxK)}` : ''}</b></div><div class="kit-stat"><span>Time</span><b class="kit-el"></b></div></div>`;
+    h += `<div class="kit-stats"><div class="kit-stat"><span>Working</span><b>${totalBusy2} / ${slots > 0 ? Math.max(slots, totalBusy2) : '—'}</b></div><div class="kit-stat${poolCls}" title="Shared ${poolTxt} unified KV pool (live helpers + Lead)"><span>${poolLabel}</span><b>${Math.round(helperK)}k${lead.ctxK ? ` + ${esc(lead.ctxK)}` : ''}</b></div><div class="kit-stat"><span>Time</span><b class="kit-el"></b></div></div>`;
     // P5 — Shared KV pressure gauge bar (violet = Lead, amber/red = live helpers)
-    h += `<div class="kit-kv${poolCls}" title="Unified ${poolMax}k KV cache: Lead ${Math.round(leadCtxNum)}k + live helpers ${Math.round(helperK)}k"><div class="kit-kv-top"><span>KV Pool · Lead ${Math.round(leadCtxNum)}k + Helpers ${Math.round(helperK)}k</span><b>${poolK}k / ${poolMax}k (${poolPct}%)${poolHot ? ' · KILL OR COMPACT!' : ''}</b></div><div class="kit-kv-bar"><div class="kit-kv-lead" style="width:${leadPct.toFixed(1)}%"></div><div class="kit-kv-help" style="width:${helpPct.toFixed(1)}%"></div></div></div>`;
-    const leadPill = !loaded ? `<span class="kit-pill s-off">${label.unloaded}</span>` : leadActive ? '<span class="kit-pill s-work">Working</span>' : '<span class="kit-pill s-off">Idle</span>';
+    h += `<div class="kit-kv${poolCls}" title="Unified ${poolTxt} KV cache: Lead ${Math.round(leadCtxNum)}k + live helpers ${Math.round(helperK)}k"><div class="kit-kv-top"><span>KV Pool · Lead ${Math.round(leadCtxNum)}k + Helpers ${Math.round(helperK)}k</span><b>${poolK}k / ${poolTxt}${poolMax ? ` (${poolPct}%)` : ''}${poolHot ? ' · KILL OR COMPACT!' : ''}</b></div><div class="kit-kv-bar"><div class="kit-kv-lead" style="width:${leadPct.toFixed(1)}%"></div><div class="kit-kv-help" style="width:${helpPct.toFixed(1)}%"></div></div></div>`;
+    // a slot that isn't ready: the gate's phase (Basalt stopped / stopping), else "Not loaded"; a starting one says so
+    const offWord = cap.kind === 'gate' ? (cap.phase === 'stopped' ? 'Stopped' : cap.phase === 'stopping' ? 'Stopping…' : label.unloaded) : label.unloaded;
+    const leadPill = cap.spin ? '<span class="kit-pill s-work">Starting…</span>' : !loaded ? `<span class="kit-pill s-off">${offWord}</span>` : leadActive ? '<span class="kit-pill s-work">Working</span>' : '<span class="kit-pill s-off">Idle</span>';
     const leadSpeed = leadActive
       ? (leadEst > 1 ? `<span style="color:#fbbf24">${gpuTps > 0 ? '' : '~'}${Math.round(leadEst)} tok/s</span>`
         : '<span style="color:#71717a">thinking / prefill…</span>')
       : '<span>idle</span>';
-    h += `<div class="kit-card${loaded ? '' : ' kit-off'}" style="cursor:default"><div class="kit-row"><span class="kit-q kit-av${!loaded ? ' kit-grey' : leadActive ? ' kit-spin' : ''}"></span><div class="kit-who"><b>Lead (Main Chat)</b><span class="kit-task">${basalt && mi.lead === false ? `Coordinator in this window (not on Basalt: all ${slots} slot${slots === 1 ? '' : 's'} go to helpers)` : `Coordinator in this window (shares the ${slots} GPU slot${slots === 1 ? '' : 's'} with helpers)`}</span></div>${leadPill}</div>`;
+    const leadTask = basalt && !cap.lead ? `Coordinator in this window (not on Basalt: all ${slots > 0 ? plural(slots, 'slot') : 'slots'} go to helpers)`
+      : slots > 0 ? `Coordinator in this window (shares the ${slots} GPU slot${slots === 1 ? '' : 's'} with helpers)` : 'Coordinator in this window';
+    h += `<div class="kit-card${loaded ? '' : ' kit-off'}" style="cursor:default"><div class="kit-row"><span class="kit-q kit-av${cap.spin ? ' kit-spin' : !loaded ? ' kit-grey' : leadActive ? ' kit-spin' : ''}"></span><div class="kit-who"><b>Lead (Main Chat)</b><span class="kit-task">${leadTask}</span></div>${leadPill}</div>`;
     h += `<div class="kit-meta">${lead.ctxK ? `<span>ctx ${esc(lead.ctxK)}</span>` : ''}${leadSpeed}</div></div>`;
-    // a card per helper slot (the Lead takes one), at most MAX_HELPERS, and never fewer than the agents of the run on disk
-    for (let i = 0, cards = Math.max(Math.min(helperSlots, MAX_HELPERS), agents.length); i < cards; i++) {
+    // a card per helper slot (the Lead takes one), at most MAX_HELPERS, and never fewer than the agents of the run on disk.
+    // Free slots beyond the model's (a cleared card of an older, bigger run) aren't drawn; many free slots (a 12- or
+    // 20-slot model) become a grid of small chips after the run's cards, so 19 helpers + the Lead fit one screen.
+    const helperCards = Math.min(helperSlots, MAX_HELPERS);
+    const freeIdx = [];
+    let runShown = 0;
+    for (let i = 0; i < agents.length; i++) if (!cardHidden[i]) runShown++;
+    const dense = !old && runShown > 6; // many live cards: drop the previews (an expanded card still shows everything)
+    const freeWord = cap.spin ? 'Starting…' : loaded ? 'Free slot' : `Status: ${offWord}`;
+    const freePill = cap.spin ? 'Starting' : loaded ? label.idle : offWord;
+    for (let i = 0, cards = Math.max(helperCards, agents.length); i < cards; i++) {
       const a = agents[i];
       const name = esc((a && !cardHidden[i] && a.name) || `Agent ${i + 1}`);
       if (!a || cardHidden[i]) {
-        h += `<div class="kit-card${loaded ? '' : ' kit-off'}"><div class="kit-row"><span class="kit-q kit-av${loaded ? '' : ' kit-grey'}"></span><div class="kit-who"><b>${name}</b><span class="kit-task">${loaded ? 'Free slot' : 'Status: Not loaded'}</span></div><span class="kit-pill s-off">${loaded ? label.idle : label.unloaded}</span></div>`;
+        if (!old && i >= helperCards) continue;
+        if (!old && helperCards > 4) { freeIdx.push(i); continue; }
+        h += `<div class="kit-card${loaded ? '' : ' kit-off'}"><div class="kit-row"><span class="kit-q kit-av${cap.spin ? ' kit-spin' : loaded ? '' : ' kit-grey'}"></span><div class="kit-who"><b>${name}</b><span class="kit-task">${freeWord}</span></div><span class="kit-pill s-off">${freePill}</span></div>`;
         h += `<div class="kit-meta"><span>idle</span><span>ctx 0k / ${shareK}</span></div></div>`;
         continue;
       }
@@ -640,7 +737,7 @@
           ? `<span class="kit-pill s-kill">Killing…</span>`
           : `<button class="kit-kill" data-kill="${i}" title="Kill ${name} now (marks Killed, frees KV slot)">✕</button>`)
         : '';
-      h += `<div class="kit-card${isTerm ? ' kit-term' : ''}" data-i="${i}">`;
+      h += `<div class="kit-card${isTerm ? ' kit-term' : ''}${dense && !expanded[i] ? ' kit-dense' : ''}" data-i="${i}">`;
       h += `<div class="kit-row"><span class="kit-q kit-av${ticking ? ' kit-spin' : runLoaded ? '' : ' kit-grey'}"></span><div class="kit-who"><b>${name}</b><span class="kit-task" title="${esc(a.title)}">${esc(a.title)}</span></div>${staleBadge}<span class="kit-pill s-${k}" title="${esc(a.status)}">${pillText}</span>${killHtml}</div>`;
       h += `<div class="kit-meta"><span>${a.rounds} rounds</span><span>ctx ${Math.round((a.tokens || 0) / 1000)}k / ${capK}</span>${ticking ? '<span class="kit-el"></span>' : `<span>${clock(a.secs)}</span>`}${tpsBadge}${a.uses && a.uses.length ? `<span style="color:#c4b5fd">+ ${esc(a.uses.join(', '))}</span>` : ''}</div>`;
       // P1: Only render progress bars on LIVE cards (terminal cards drop their bar so dead != alive)
@@ -648,7 +745,7 @@
         h += `<div class="kit-bar"><div style="width:${pct}%"></div></div>`;
       }
       // P6: Git worktree handoff pill (branch + clean/dirty + click-to-copy path)
-      if (a.git && a.git.branch) {
+      if (a.git && a.git.branch && (!dense || expanded[i])) {
         const g = a.git;
         const leaf = String(g.path || '').replace(/\\/g, '/').split('/').filter(Boolean).slice(-2).join('/');
         const gCls = g.dirty > 0 ? 'g-dirty' : 'g-clean';
@@ -658,13 +755,21 @@
       if (ticking && a.action) h += `<div class="kit-act">› ${esc(a.action)}</div>`;
       else if (k === 'fail') h += `<div class="kit-act" style="color:#f87171">${esc(a.status)}</div>`;
       // P4: Show concise report preview on collapsed terminal cards so timeouts never hide summaries
-      if (isTerm && a.report && !expanded[i]) h += `<div class="kit-preview">${esc(a.report.slice(0, 220))}</div>`;
+      if (isTerm && a.report && !expanded[i] && !dense) h += `<div class="kit-preview">${esc(a.report.slice(0, 220))}</div>`;
       // the model's reasoning as it's written (Qwen's thinking is open text)
-      if (ticking && a.think && !expanded[i]) h += `<div class="kit-think">${esc(a.think.slice(-320))}</div>`;
+      if (ticking && a.think && !expanded[i] && !dense) h += `<div class="kit-think">${esc(a.think.slice(-320))}</div>`;
       if (expanded[i] && a.think) h += `<div class="kit-thinkfull">${esc(a.think)}</div>`;
       if (expanded[i]) {
         if (a.feed && a.feed.length) h += `<div class="kit-feed">${a.feed.map(f => `<div title="${esc(f)}">${esc(f)}</div>`).join('')}</div>`;
         if (a.report) h += `<div class="kit-report">${esc(a.report)}</div>`;
+      }
+      h += '</div>';
+    }
+    if (freeIdx.length) {
+      // the free slots as chips: the same words in the tooltip, the context share beside the name
+      h += '<div class="kit-grid">';
+      for (const i of freeIdx) {
+        h += `<div class="kit-chip${loaded ? '' : ' kit-off'}" title="Agent ${i + 1} · ${freeWord} · ${freePill} · ctx 0k / ${shareK}"><span class="kit-q kit-av${cap.spin ? ' kit-spin' : loaded ? '' : ' kit-grey'}"></span><b>Agent ${i + 1}</b><span class="kit-cx">${shareK}</span></div>`;
       }
       h += '</div>';
     }

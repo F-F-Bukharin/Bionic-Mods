@@ -142,9 +142,55 @@ fn limits_for(fixed: bool, st: Option<&ModelStatus>) -> Limits {
     }
 }
 
-/// KIT_AGENTS_FIXED=1: always 4 helpers in a 131,072-token pool, whatever the model has loaded.
-fn agents_fixed() -> bool {
+/// KIT_AGENTS_FIXED=1: always 4 helpers in a 131,072-token pool, whatever the model has loaded. The Images ticker
+/// then writes `"fixed":true` into agents\gpu.js and the panel shows its old fixed numbers.
+pub(crate) fn agents_fixed() -> bool {
     env_is("KIT_AGENTS_FIXED", "1")
+}
+
+/// The `"gate"` part of agents\gpu.js (appended like `gpu_js_extra`): the backend `kit --basalt` serves, known while
+/// Basalt is stopped too. `name` = Bionic's name for the entry ("" when none points at the gate), `ceiling` = the
+/// elastic KV pool Basalt last reported (0 = not seen yet), `lead` = the lead chat keeps a slot. `helpers` and `cap`
+/// are kit's own numbers for that capacity (0 when the slots aren't known), so the panel's cards match `agents`.
+pub fn gate_js(g: &crate::basalt::Gate, name: &str, ceiling: u64, lead: bool) -> String {
+    let kv = crate::basalt::Kv { ctx: g.ctx, ceiling, used: 0, lead };
+    let lim = Limits::basalt(g.slots, kv);
+    let (helpers, cap) = if g.slots > 0 { (lim.max, lim.cap_idle(lim.max.max(1)).0) } else { (0, 0) };
+    format!(
+        ",\"gate\":{{\"phase\":{},\"name\":{},\"model\":{},\"label\":{},\"slots\":{},\"ctx\":{},\"kv\":{},\"pool\":{},\"lead\":{lead},\"helpers\":{helpers},\"cap\":{cap}}}",
+        json::quote(&g.phase),
+        json::quote(name),
+        json::quote(&g.model),
+        json::quote(&g.label),
+        g.slots,
+        g.ctx,
+        json::quote(&g.kv),
+        kv.pool()
+    )
+}
+
+/// Bionic's name for the external model entry that sends `model` to `port` ("Qwen 4 Optimal-B"), from its
+/// external-api-models.json; None when no enabled entry does. Only names are read (never keys).
+pub fn external_name(port: u16, model: &str) -> Option<String> {
+    let home = PathBuf::from(std::env::var_os("USERPROFILE")?);
+    external_name_in(&std::fs::read_to_string(home.join(r".lmstudio\apps\bionic\external-api-models.json")).ok()?, port, model)
+}
+
+fn external_name_in(text: &str, port: u16, model: &str) -> Option<String> {
+    let j = json::parse(text.trim_start_matches('\u{feff}')).ok()?;
+    let Some(Json::Obj(models)) = j.get("models") else { return None };
+    let at = format!(":{port}");
+    models
+        .iter()
+        .find(|(_, m)| {
+            let url = m.get("baseUrl").and_then(Json::str).unwrap_or("");
+            let host_port = url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or("");
+            !matches!(m.get("enabled"), Some(Json::Bool(false)))
+                && host_port.ends_with(&at)
+                && (host_port.starts_with("127.0.0.1") || host_port.starts_with("localhost"))
+                && m.get("model").and_then(Json::str).is_some_and(|x| x.eq_ignore_ascii_case(model))
+        })
+        .map(|(k, _)| k.clone())
 }
 
 /// The limits of the model loaded now. The Images ticker (another process, so no shared memory) already
@@ -683,6 +729,147 @@ fn bionic_port() -> u16 {
         .and_then(|j| j.get("port").and_then(Json::num))
         .map(|n| n as u16)
         .unwrap_or(1234)
+}
+
+/// Where one `agents` call sends its helpers, decided once for the whole run (start and run used to ask `port()`
+/// three times, and a Basalt slow to answer one /props probe sent the rest to Bionic's server).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// KIT_LLM_PORT, a Basalt started by hand, or Bionic's own server: the model is the one loaded there
+    Port(u16),
+    /// the Basalt gate (`kit --basalt`): its port and model id; it starts Basalt on the first request if needed.
+    /// `slots` / `ctx` from its command line (0 = unknown), `running` = Basalt is up now.
+    Gate { port: u16, model: String, slots: u64, ctx: u64, running: bool },
+}
+
+impl Route {
+    pub(crate) fn port(&self) -> u16 {
+        match self {
+            Route::Port(p) | Route::Gate { port: p, .. } => *p,
+        }
+    }
+}
+
+/// The external model the user last picked in Bionic (its sessions.lastSelectedModelSpecifier, type externalApi),
+/// e.g. "Qwen 4 Optimal-B"; None for a local model.
+fn last_selected_external(settings: &str) -> Option<String> {
+    let j = json::parse(settings.trim_start_matches('\u{feff}')).ok()?;
+    let s = j.get("sessions")?.get("lastSelectedModelSpecifier")?;
+    (s.get("type").and_then(Json::str) == Some("externalApi")).then(|| s.get("model").and_then(Json::str).map(str::to_string))?
+}
+
+/// The local port Bionic's external model entry `name` sends to (127.0.0.1 / localhost only); None otherwise.
+fn external_port_in(models_text: &str, name: &str) -> Option<u16> {
+    let j = json::parse(models_text.trim_start_matches('\u{feff}')).ok()?;
+    let Some(Json::Obj(models)) = j.get("models") else { return None };
+    let (_, m) = models.iter().find(|(k, _)| k == name)?;
+    let url = m.get("baseUrl").and_then(Json::str)?;
+    let host_port = url.split("://").nth(1).unwrap_or(url).split('/').next()?;
+    let (host, port) = host_port.rsplit_once(':')?;
+    matches!(host, "127.0.0.1" | "localhost").then(|| port.parse().ok())?
+}
+
+/// Whether the lead chat runs on an external model that Bionic sends to `port` (the gate): then its helpers must go
+/// there too, never to Bionic's own llama.cpp model.
+fn lead_on_port(port: u16) -> bool {
+    let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else { return false };
+    let read = |f: &str| std::fs::read_to_string(home.join(f)).ok();
+    let Some(name) = read(r".lmstudio\apps\bionic\.internal\settings.json").and_then(|t| last_selected_external(&t)) else { return false };
+    read(r".lmstudio\apps\bionic\external-api-models.json").and_then(|t| external_port_in(&t, &name)) == Some(port)
+}
+
+/// What `pick_route` decides from (gathered by `helper_route`, given by tests).
+pub(crate) struct RouteFacts<'a> {
+    /// KIT_LLM_PORT
+    pub env: Option<u16>,
+    /// the gate's port and its /gate/status, when a gate answers
+    pub gate: Option<(u16, &'a crate::basalt::Gate)>,
+    /// the lead chat runs on the gate's external entry
+    pub lead_on_gate: bool,
+    /// the switch file's port (a Basalt started by hand, or the gate's own)
+    pub switch_port: Option<u16>,
+    /// Basalt answers /props on the switch file's port
+    pub switch_answers: bool,
+    /// a basalt.exe process runs
+    pub basalt_running: bool,
+    pub bionic: u16,
+}
+
+/// The rule: KIT_LLM_PORT; else the gate whenever its Basalt is starting or running, or the lead chat is on it;
+/// else a hand-started Basalt that answers; else Bionic's server, but never while a Basalt holds the GPU (Bionic
+/// would load its own model beside it: 2026-12-19, the PC nearly hung).
+pub(crate) fn pick_route(f: &RouteFacts) -> Result<Route, String> {
+    if let Some(p) = f.env {
+        return Ok(Route::Port(p));
+    }
+    if let Some((port, g)) = f.gate {
+        let live = matches!(g.phase.as_str(), "starting" | "running");
+        if live || f.lead_on_gate || f.switch_port == Some(port) {
+            if g.model.is_empty() {
+                return Err(format!("the Basalt gate on port {port} names no model; helpers won't fall back to Bionic's own model"));
+            }
+            return Ok(Route::Gate { port, model: g.model.clone(), slots: g.slots, ctx: g.ctx, running: g.phase == "running" });
+        }
+    }
+    if let Some(p) = f.switch_port {
+        if f.switch_answers {
+            return Ok(Route::Port(p));
+        }
+        if f.basalt_running {
+            return Err(format!(
+                "Basalt runs but doesn't answer on port {p} (busy or loading): try again in a minute. Helpers won't use Bionic's own model meanwhile (two models in VRAM hang the PC)"
+            ));
+        }
+        // a switch file left behind with no Basalt: Bionic's server, as before
+    }
+    if f.basalt_running {
+        return Err("Basalt holds the GPU but no gate or switch file says where: helpers won't use Bionic's own model beside it (two models in VRAM hang the PC). Start `kit --basalt`, or stop Basalt".into());
+    }
+    if f.lead_on_gate {
+        return Err("this chat runs on the Basalt gate's model, but the gate (`kit --basalt`) isn't answering: start it, then call agents again. Helpers won't load Bionic's own model instead".into());
+    }
+    Ok(Route::Port(f.bionic))
+}
+
+/// The route for this `agents` call: one /gate/status GET (0.5 s connect; refused at once when no gate listens), a
+/// small settings read and a process-list snapshot.
+fn helper_route() -> Result<Route, String> {
+    let env = std::env::var("KIT_LLM_PORT").ok().and_then(|p| p.trim().parse().ok());
+    if env.is_some() {
+        return pick_route(&RouteFacts { env, gate: None, lead_on_gate: false, switch_port: None, switch_answers: false, basalt_running: false, bionic: 0 });
+    }
+    let gport = crate::basalt::gate_port();
+    let gate = crate::basalt::gate_status(gport);
+    let switch_port = crate::basalt::port();
+    let switch_answers = switch_port.is_some() && crate::basalt::active_port().is_some();
+    pick_route(&RouteFacts {
+        env,
+        gate: gate.as_ref().map(|g| (gport, g)),
+        lead_on_gate: lead_on_port(gport),
+        switch_port,
+        switch_answers,
+        basalt_running: crate::images::running("basalt.exe"),
+        bionic: bionic_port(),
+    })
+}
+
+/// The model the helpers name: the gate's model id, or the one loaded on that port (never one to be loaded).
+fn route_model(r: &Route) -> Result<String, String> {
+    match r {
+        Route::Gate { model, .. } => Ok(model.clone()),
+        Route::Port(p) => loaded_model(*p),
+    }
+}
+
+/// The helper limits for a route: the gate's slots and context while Basalt is still stopped or loading (its
+/// /props can't answer yet), else what the server reports.
+fn route_limits(r: &Route) -> Limits {
+    match r {
+        Route::Gate { slots, ctx, running: false, .. } if *slots > 0 && !agents_fixed() => {
+            Limits::basalt(*slots, crate::basalt::Kv { ctx: *ctx, ceiling: 0, used: 0, lead: true })
+        }
+        _ => limits(Some(r.port())),
+    }
 }
 
 /// The id of the model loaded now (a Qwen one first). Starts the local server if it's off.
@@ -1930,8 +2117,10 @@ fn slot() -> &'static (std::sync::Mutex<Slot>, std::sync::Condvar) {
 
 /// Starts the agents in the background and returns at once.
 pub fn start(tasks: Vec<String>, names: Vec<String>, uses: Vec<String>, edit: bool, minutes: u64, effort: String) -> Result<String, String> {
-    // how many helpers the loaded model has slots for, and the pool they share (one request to the server)
-    let lim = limits(Some(port()));
+    // where the helpers go, decided once (the gate whenever its Basalt is up or the lead is on it; never Bionic's
+    // own model beside a Basalt), then how many the model has slots for and the pool they share
+    let route = helper_route()?;
+    let lim = route_limits(&route);
     lim.check(tasks.len())?;
     let fresh = || Slot { active: true, result: None, last_report: None, status: format!("{} agents starting", tasks.len()), done_at: None };
     if crate::serial() {
@@ -1942,7 +2131,7 @@ pub fn start(tasks: Vec<String>, names: Vec<String>, uses: Vec<String>, edit: bo
             return Err("agents are still working: call agents_wait for their reports first".into());
         }
         // check the model now, so the coordinator hears about a problem right away
-        loaded_model(port())?;
+        route_model(&route)?;
         *g = fresh();
     } else {
         // calls run side by side now, so this may be another chat: agents_wait would hand it the
@@ -1954,7 +2143,7 @@ pub fn start(tasks: Vec<String>, names: Vec<String>, uses: Vec<String>, edit: bo
         // the model check is an HTTP call (and may start the server): not under the lock, which
         // agents_wait and the heartbeat also take. Check the model now, so the coordinator hears
         // about a problem right away.
-        loaded_model(port())?;
+        route_model(&route)?;
         let mut g = slot().0.lock().map_err(|_| "agents state poisoned")?;
         // another call may have started a run while the model was checked
         if slot_busy(&g) {
@@ -1972,7 +2161,7 @@ pub fn start(tasks: Vec<String>, names: Vec<String>, uses: Vec<String>, edit: bo
             }
             slot().1.notify_all();
         };
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&tasks, &names, &uses, edit, minutes, &effort, lim, &mut progress)))
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&tasks, &names, &uses, edit, minutes, &effort, lim, &route, &mut progress)))
             .unwrap_or_else(|_| Err("agents failed inside kit (a bug)".into()));
         if let Ok(mut g) = slot().0.lock() {
             g.active = false;
@@ -2136,12 +2325,14 @@ fn prune_runs(dir: &Path, keep: usize) {
 }
 
 /// Runs the agents and returns their reports. `progress` gets a line as each one works.
-pub fn run(tasks: &[String], names: &[String], uses: &[String], edit: bool, minutes: u64, effort: &str, lim: Limits, progress: &mut dyn FnMut(&str)) -> Result<String, String> {
+#[allow(clippy::too_many_arguments)]
+pub fn run(tasks: &[String], names: &[String], uses: &[String], edit: bool, minutes: u64, effort: &str, lim: Limits, route: &Route, progress: &mut dyn FnMut(&str)) -> Result<String, String> {
     let effort = api_effort(effort);
     lim.check(tasks.len())?;
     let cap = lim.cap(tasks.len(), lead_tokens()).unwrap_or_else(|_| lim.cap_idle(tasks.len()));
-    let port = port();
-    let model = loaded_model(port)?;
+    // the route `start` decided: asked again here, one slow /props probe could send the run to Bionic's server
+    let port = route.port();
+    let model = route_model(route)?;
     let t = sys::local_time();
     let run_id = format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second);
     let dir = data_dir().join("agents").join(&run_id);
@@ -2874,11 +3065,106 @@ mod tests {
     }
 
     #[test]
+    fn the_gate_backend_goes_to_the_panel_with_kits_own_helper_numbers() {
+        let g = crate::basalt::Gate { phase: "stopped".into(), model: "Qwen4-35B-A3B-abliterated-NVFP4.basalt".into(), label: "Qwen4 35B-A3B abliterated".into(), slots: 20, ctx: 262_144, kv: "nvfp4".into() };
+        // Basalt not seen yet: the pool is one context, 19 helpers share it
+        let s = gate_js(&g, "Qwen 4 Optimal-B", 0, true);
+        assert_eq!(
+            s,
+            r#","gate":{"phase":"stopped","name":"Qwen 4 Optimal-B","model":"Qwen4-35B-A3B-abliterated-NVFP4.basalt","label":"Qwen4 35B-A3B abliterated","slots":20,"ctx":262144,"kv":"nvfp4","pool":262144,"lead":true,"helpers":19,"cap":11264}"#
+        );
+        // the elastic pool Basalt reported last time: kit's cap with it (same numbers as gpu_js_extra would give)
+        assert!(gate_js(&g, "", 758_528, true).contains(r#""pool":758528,"lead":true,"helpers":19,"cap":36864}"#));
+        // lead elsewhere: every slot a helper (clamped to MAX_HELPERS)
+        assert!(gate_js(&g, "", 758_528, false).contains(r#""helpers":19,"#));
+        // an older gate that doesn't say its slots: no helper numbers invented
+        let old = crate::basalt::Gate { slots: 0, ctx: 0, kv: String::new(), ..g.clone() };
+        assert!(gate_js(&old, "", 0, true).ends_with(r#""helpers":0,"cap":0}"#));
+        // the file stays valid JS/JSON with the gate part in it
+        let file = format!("{{\"loadedModel\":\"\",\"parallel\":0,\"pool\":0{}}}", gate_js(&g, "Qwen \"4\"", 0, true));
+        assert!(json::parse(&file).unwrap().get("gate").and_then(|x| x.get("name")).and_then(Json::str) == Some("Qwen \"4\""));
+    }
+
+    #[test]
+    fn bionics_name_for_the_entry_that_points_at_the_gate() {
+        let cfg = r#"{"CONSENT": true, "models": {
+            "Off one": {"enabled": false, "baseUrl": "http://127.0.0.1:8080/v1", "apiKey": "x", "model": "Qwen4-35B-A3B-abliterated-NVFP4.basalt"},
+            "Remote": {"enabled": true, "baseUrl": "https://api.example.com:8080/v1", "model": "Qwen4-35B-A3B-abliterated-NVFP4.basalt"},
+            "Qwen 4 Optimal-B": {"enabled": true, "baseUrl": "http://127.0.0.1:8080/v1", "apiKey": "x", "model": "Qwen4-35B-A3B-abliterated-NVFP4.basalt"},
+            "Next model": {"enabled": true, "baseUrl": "http://localhost:8090", "model": "Future-9B.basalt"}}}"#;
+        assert_eq!(external_name_in(cfg, 8080, "qwen4-35b-a3b-abliterated-nvfp4.basalt").as_deref(), Some("Qwen 4 Optimal-B"));
+        assert_eq!(external_name_in(cfg, 8090, "Future-9B.basalt").as_deref(), Some("Next model"));
+        assert_eq!(external_name_in(cfg, 8081, "Qwen4-35B-A3B-abliterated-NVFP4.basalt"), None, "another port");
+        assert_eq!(external_name_in(cfg, 8080, "Other.basalt"), None, "another model");
+        assert_eq!(external_name_in("garbage", 8080, "x"), None);
+    }
+
+    #[test]
     fn the_helpers_port_is_kit_llm_port_then_a_basalt_that_answers_then_bionic() {
         assert_eq!(pick_port(Some(9), Some(8080), 1235), 9);
         assert_eq!(pick_port(None, Some(8080), 1235), 8080);
         // the switch file is there but Basalt is down (basalt::active_port is None): Bionic's server
         assert_eq!(pick_port(None, None, 1235), 1235);
+    }
+
+    #[test]
+    fn helpers_go_to_the_gate_whenever_its_basalt_is_up_and_never_to_bionic_beside_it() {
+        let gate = |phase: &str| crate::basalt::Gate {
+            phase: phase.into(),
+            model: "Qwen4-35B-A3B-abliterated-NVFP4.basalt".into(),
+            label: String::new(),
+            slots: 20,
+            ctx: 262_144,
+            kv: "nvfp4".into(),
+        };
+        fn facts(g: Option<&crate::basalt::Gate>) -> RouteFacts<'_> {
+            RouteFacts { env: None, gate: g.map(|g| (8080, g)), lead_on_gate: false, switch_port: None, switch_answers: false, basalt_running: false, bionic: 1235 }
+        }
+        let to_gate = |running| Route::Gate { port: 8080, model: "Qwen4-35B-A3B-abliterated-NVFP4.basalt".into(), slots: 20, ctx: 262_144, running };
+        let (running, starting, stopped) = (gate("running"), gate("starting"), gate("stopped"));
+        // 2026-12-19: Basalt running (and its /props slow under load): the gate, whatever /props says
+        assert_eq!(pick_route(&RouteFacts { switch_port: Some(8080), basalt_running: true, ..facts(Some(&running)) }), Ok(to_gate(true)));
+        assert_eq!(pick_route(&facts(Some(&running))), Ok(to_gate(true)), "running without its switch file yet");
+        assert_eq!(pick_route(&facts(Some(&starting))), Ok(to_gate(false)), "starting: wait for it, don't load Bionic's");
+        // the lead chat is on Qwen 4 Optimal-B (the gate): the gate even while Basalt is stopped (it starts it)
+        assert_eq!(pick_route(&RouteFacts { lead_on_gate: true, ..facts(Some(&stopped)) }), Ok(to_gate(false)));
+        // lead on a local model, gate idle: Bionic's server, as before
+        assert_eq!(pick_route(&facts(Some(&stopped))), Ok(Route::Port(1235)));
+        assert_eq!(pick_route(&facts(None)), Ok(Route::Port(1235)));
+        // KIT_LLM_PORT wins
+        assert_eq!(pick_route(&RouteFacts { env: Some(9), ..facts(Some(&running)) }), Ok(Route::Port(9)));
+        // lead on the gate but no gate answers: refuse, never JIT-load Bionic's model
+        let e = pick_route(&RouteFacts { lead_on_gate: true, ..facts(None) }).unwrap_err();
+        assert!(e.contains("isn't answering") && e.contains("won't load"), "{e}");
+        // a hand-started Basalt (switch file names its own port)
+        assert_eq!(pick_route(&RouteFacts { switch_port: Some(8090), switch_answers: true, basalt_running: true, ..facts(None) }), Ok(Route::Port(8090)));
+        let e = pick_route(&RouteFacts { switch_port: Some(8090), switch_answers: false, basalt_running: true, ..facts(None) }).unwrap_err();
+        assert!(e.contains("doesn't answer") && e.contains("won't use Bionic"), "busy Basalt: refuse, don't fall back: {e}");
+        // a switch file left behind, no Basalt: Bionic's server
+        assert_eq!(pick_route(&RouteFacts { switch_port: Some(8090), ..facts(None) }), Ok(Route::Port(1235)));
+        // basalt.exe holds the GPU with nothing saying where: refuse
+        assert!(pick_route(&RouteFacts { basalt_running: true, ..facts(None) }).is_err());
+        // a gate that names no model: refuse rather than guess
+        let nameless = crate::basalt::Gate { model: String::new(), ..gate("running") };
+        assert!(pick_route(&facts(Some(&nameless))).is_err());
+        assert_eq!(to_gate(true).port(), 8080);
+    }
+
+    #[test]
+    fn the_lead_on_an_external_gate_entry_is_recognised() {
+        let settings = r#"{"agent":{"rootModelSpecifier":{"type":"indexed","indexedModelIdentifier":"local/qwen-4-optimal"}},"sessions":{"lastSelectedModelSpecifier":{"type":"externalApi","model":"Qwen 4 Optimal-B"}}}"#;
+        assert_eq!(last_selected_external(settings).as_deref(), Some("Qwen 4 Optimal-B"));
+        assert_eq!(last_selected_external(r#"{"sessions":{"lastSelectedModelSpecifier":{"type":"indexed","indexedModelIdentifier":"local/qwen-4-optimal"}}}"#), None);
+        assert_eq!(last_selected_external(r#"{"sessions":{"lastSelectedModelSpecifier":null}}"#), None);
+        assert_eq!(last_selected_external("garbage"), None);
+        let models = r#"{"models":{
+            "Qwen 4 Optimal-B": {"enabled": true, "baseUrl": "http://127.0.0.1:8080/v1", "model": "Qwen4-35B-A3B-abliterated-NVFP4.basalt"},
+            "Remote": {"enabled": true, "baseUrl": "https://api.example.com:8080/v1", "model": "x"},
+            "Local name": {"baseUrl": "http://localhost:8090/v1"}}}"#;
+        assert_eq!(external_port_in(models, "Qwen 4 Optimal-B"), Some(8080));
+        assert_eq!(external_port_in(models, "Local name"), Some(8090));
+        assert_eq!(external_port_in(models, "Remote"), None, "not this PC");
+        assert_eq!(external_port_in(models, "Qwen 4 Optimal"), None, "no partial match: the llama.cpp model is not the gate's");
     }
 
     #[test]

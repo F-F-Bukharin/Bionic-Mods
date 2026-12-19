@@ -244,6 +244,47 @@ fn parse_metrics(body: &str) -> (u64, u64) {
     (cap, num(kv.and_then(|k| k.get("used_tokens"))))
 }
 
+/// The port `kit --basalt` (the gate, gate.rs) listens on: KIT_BASALT_PORT, else 8080.
+pub fn gate_port() -> u16 {
+    std::env::var("KIT_BASALT_PORT").ok().and_then(|v| v.trim().parse().ok()).filter(|&p| p != 0).unwrap_or(DEFAULT_PORT)
+}
+
+/// What the gate's GET /gate/status says: the backend Bionic's external entry points at, known while Basalt itself is
+/// stopped (the gate answers from its config) as well as while it runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Gate {
+    /// stopped, starting, running or stopping
+    pub phase: String,
+    /// the model name Bionic sends (the .basalt file's name)
+    pub model: String,
+    pub label: String,
+    /// `--max-running`, `--max-context`, `--kv` of the command line it starts (or started) Basalt with; 0 / "" unknown
+    pub slots: u64,
+    pub ctx: u64,
+    pub kv: String,
+}
+
+/// One quick GET of /gate/status (0.5 s connect; a closed port is refused at once). None when no gate answers there.
+pub fn gate_status(port: u16) -> Option<Gate> {
+    match http::get_quick(port, "/gate/status") {
+        Ok((200, body)) => parse_gate(&body),
+        _ => None,
+    }
+}
+
+fn parse_gate(body: &str) -> Option<Gate> {
+    let j = json::parse(body).ok()?;
+    let s = |k: &str| j.get(k).and_then(Json::str).unwrap_or("").to_string();
+    let n = |k: &str| j.get(k).and_then(Json::num).map_or(0, |n| n as u64);
+    let phase = s("phase");
+    if phase.is_empty() {
+        return None; // not the gate
+    }
+    let model = s("model");
+    let label = Some(s("label")).filter(|l| !l.is_empty()).unwrap_or_else(|| label_of(&model));
+    Some(Gate { phase, model, label, slots: n("slots"), ctx: n("context"), kv: s("kv") })
+}
+
 /// Generation figures for the Agents panel's token counter: the live decode rate of all slots (tok/s) and the
 /// lifetime count of generated tokens (Basalt counts a request when it ends; with a totals file it survives restarts).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -281,7 +322,7 @@ fn parse_gen(body: &str) -> Option<Gen> {
 
 /// `...\Qwen4-35B-A3B-abliterated-NVFP4.basalt` -> `Qwen4 35B-A3B abliterated`: the file's name without its
 /// extension and quantisation, words apart, the active-parameter count (A3B) joined to the size before it.
-fn label_of(model_path: &str) -> String {
+pub(crate) fn label_of(model_path: &str) -> String {
     let file = model_path.rsplit(['\\', '/']).next().unwrap_or("");
     let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
     let quant = |t: &str| {
@@ -380,6 +421,25 @@ mod tests {
         ] {
             assert_eq!(label_of(path), want, "{path}");
         }
+    }
+
+    #[test]
+    fn gate_status_fields() {
+        let body = r#"{"phase":"stopped","up":false,"pid":0,"active":0,"idleSeconds":5,"idleLimitSeconds":600,"unloaded":[],"error":null,"model":"Qwen4-35B-A3B-abliterated-NVFP4.basalt","label":"Qwen4 35B-A3B abliterated","slots":20,"context":262144,"kv":"nvfp4","port":8080,"basaltPort":8081}"#;
+        let g = parse_gate(body).unwrap();
+        assert_eq!((g.phase.as_str(), g.slots, g.ctx, g.kv.as_str(), g.label.as_str()), ("stopped", 20, 262_144, "nvfp4", "Qwen4 35B-A3B abliterated"));
+        assert_eq!(g.model, "Qwen4-35B-A3B-abliterated-NVFP4.basalt");
+        // an older gate (no capacity fields): phase and model, a label from the file name, 0 = not known
+        let g = parse_gate(r#"{"phase":"starting","model":"Mistral-5-Nano-FP8.basalt"}"#).unwrap();
+        assert_eq!((g.phase.as_str(), g.label.as_str(), g.slots, g.ctx), ("starting", "Mistral 5 Nano", 0, 0));
+        // something else on the port (llama-server's 404 JSON, plain text): not a gate
+        assert_eq!(parse_gate(r#"{"error":{"code":404}}"#), None);
+        assert_eq!(parse_gate("not found"), None);
+        // a closed port: None, at once
+        let closed = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let t = Instant::now();
+        assert_eq!(gate_status(closed), None);
+        assert!(t.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
