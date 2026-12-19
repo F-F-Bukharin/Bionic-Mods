@@ -7,13 +7,13 @@
       "type": "model",
       "purpose": "baseModel",
       "modelKeys": [
-        "detectivevoke/mistral-5-nano-concise-gguf"
+        "xylolabs/nemochonk-nano-95b-a7b-preview-uncensored-gguf"
       ],
       "sources": [
         {
           "type": "huggingface",
-          "user": "detectivevoke",
-          "repo": "Mistral-5-Nano-Concise-GGUF"
+          "user": "Xylolabs",
+          "repo": "NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF"
         }
       ]
     }

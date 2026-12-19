@@ -1,241 +1,319 @@
 {
-  "schema": 1,
-  "name": "desktop-rtx5080-16gb",
-  "status": "measured",
-  "comment": "Every value below is what the desktop (RTX 5080 16 GB, Ryzen 9 9900X, 64 GB RAM) runs today, tuned by benchmark 2026-12-11..19. Apply it to get the same settings without repeating the hours of tests: presets\\apply-preset.ps1 -Preset presets\\desktop-rtx5080-16gb.json. make-laptop-pack.ps1 refreshes the load/sampling values from the live hub model.yaml files each time it runs (see liveRefresh).",
-  "hardware": { "gpu": "NVIDIA GeForce RTX 5080 16 GB", "cpu": "AMD Ryzen 9 9900X", "ram_gb": 64 },
-  "models": {
-    "mistral-5-nano-optimal": {
-      "fits": true,
-      "apply": true,
-      "note": "NemoChonk-Nano-95B-A7B Concise v2 Q3_K (~46 GB, routed experts in RAM, 6 GiB GPU expert cache; 8 GiB was no better, 10 GiB collapsed to 11 tok/s; 10 threads, 12/16 slower; 3 slots on one shared KV pool = 71 tok/s combined). Engine 2.89.0 hangs loading it, so it stays on 2.87.1.",
-      "engine": { "name": "llama.cpp-win-x86_64-nvidia-cuda-avx2", "version": "2.87.1" },
-      "load": {
-        "autoFit": true,
-        "contextLength": 65536,
-        "offloadRatio": 1,
-        "numParallelSessions": 3,
-        "offloadKVCacheToGpu": true,
-        "flashAttention": true,
-        "kCacheQuantizationType": "q8_0",
-        "vCacheQuantizationType": "q8_0",
-        "tryMmap": true,
-        "keepModelInMemory": false,
-        "evalBatchSize": 2048,
-        "physicalBatchSize": 512,
-        "cpuThreadPoolSize": 10,
-        "moeCacheMiB": 6144,
-        "numCpuExpertLayersRatio": 0
-      },
-      "sampling": {
-        "temperature": 1,
-        "topK": 0,
-        "topP": 1,
-        "minP": 0.005,
-        "repeatPenalty": 1.02,
-        "presencePenalty": 0.05,
-        "reasoningBudgetTokens": 8192
-      },
-      "concrete": [
-        "detectivevoke\\Mistral-5-Nano-Concise-GGUF\\Mistral-5-Nano-Concise-v2-Q3_K-00001-of-00002.gguf.json"
-      ]
-    },
-    "qwen-4-optimal": {
-      "fits": true,
-      "apply": true,
-      "note": "Qwen4-35B-A3B abliterated GSQ-RCO IQ3_XXS on llama.cpp: ub512 + 4 slots = 86 tok/s single, 165 combined at 4 at once (engine 2.89.0 is +14-17% over 2.87). The Basalt build of the same model is the fast path (see basalt section).",
-      "engine": { "name": "llama.cpp-win-x86_64-nvidia-cuda-avx2", "version": "2.89.0" },
-      "load": {
-        "autoFit": true,
-        "contextLength": 131072,
-        "autoFitMinContextLength": 131072,
-        "numParallelSessions": 4,
-        "useUnifiedKvCache": true,
-        "offloadKVCacheToGpu": true,
-        "flashAttention": true,
-        "kCacheQuantizationType": "q8_0",
-        "vCacheQuantizationType": "q8_0",
-        "tryMmap": true,
-        "evalBatchSize": 2048,
-        "physicalBatchSize": 512,
-        "cpuThreadPoolSize": 10
-      },
-      "load_raw": {
-        "llm.load.llama.speculativeDecoding.draftMtp": false,
-        "llm.load.llama.speculativeDecoding.draftSimple": false,
-        "llm.load.llama.speculativeDecoding.draftDflashSidecar": false,
-        "llm.load.llama.speculativeDecoding.draftDsparkSidecar": false,
-        "llm.load.llama.speculativeDecoding.draftMtpSidecar": false,
-        "llm.load.llama.speculativeDecoding.draftModel": "",
-        "llm.load.llama.speculativeDecoding.draftMaxTokens": 2,
-        "llm.load.llama.speculativeDecoding.draftMinTokens": 0,
-        "llm.load.llama.speculativeDecoding.draftMinContinueProbability": 0
-      },
-      "sampling": {
-        "temperature": 1,
-        "topK": 20,
-        "topP": 0.95,
-        "minP": 0.01,
-        "repeatPenalty": 1,
-        "presencePenalty": 0,
-        "reasoningBudgetTokens": 32768
-      },
-      "concrete": [
-        "SC117\\Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF\\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf.json"
-      ]
-    },
-    "spark-optimal": {
-      "fits": true,
-      "apply": true,
-      "note": "Spark X2.6 4B abliterated FIT QUALITY-3G Q5_K_M (dense, 3.0 GB) entirely on the GPU. q8_0 KV (6/6 recall at 32k/64k/120k, same speed as f16 deep into long tasks, half the VRAM), 12 slots on one shared 384k pool, no drafter (DSpark helps only at 1-2 streams). 686 tok/s combined at 16 agents.",
-      "engine": { "name": "llama.cpp-win-x86_64-nvidia-cuda13-avx2", "version": "2.89.0" },
-      "load": {
-        "autoFit": false,
-        "contextLength": 393216,
-        "offloadRatio": 1,
-        "numParallelSessions": 12,
-        "offloadKVCacheToGpu": true,
-        "flashAttention": true,
-        "kCacheQuantizationType": "q8_0",
-        "vCacheQuantizationType": "q8_0",
-        "tryMmap": true,
-        "evalBatchSize": 2048,
-        "physicalBatchSize": 512,
-        "cpuThreadPoolSize": 6
-      },
-      "sampling": {
-        "temperature": 1,
-        "topK": 0,
-        "topP": 0.95,
-        "minP": 0,
-        "repeatPenalty": 1.02,
-        "presencePenalty": 0.05,
-        "reasoningBudgetTokens": 8192
-      },
-      "concrete": []
-    },
-    "nanbeige-optimal": {
-      "fits": true,
-      "apply": true,
-      "note": "Nanbeige4.3-3B abliterated Q6_K_XL. Reasons at great length: reasoning budget 32768, Preserve Thinking off by default (a custom field in the hub yaml).",
-      "engine": null,
-      "load": {
-        "autoFit": false,
-        "contextLength": 92160,
-        "offloadRatio": 1,
-        "numParallelSessions": 1,
-        "offloadKVCacheToGpu": true,
-        "flashAttention": true,
-        "kCacheQuantizationType": "q8_0",
-        "vCacheQuantizationType": "q8_0",
-        "tryMmap": true,
-        "keepModelInMemory": false,
-        "evalBatchSize": 2048,
-        "physicalBatchSize": 512,
-        "cpuThreadPoolSize": 6
-      },
-      "sampling": {
-        "temperature": 0.6,
-        "topK": 20,
-        "topP": 0.95,
-        "minP": 0,
-        "repeatPenalty": 1,
-        "presencePenalty": 0,
-        "reasoningBudgetTokens": 32768
-      },
-      "concrete": [
-        "onemunanoyo\\Nanbeige4.3-3B-Abliterated-GGUF\\Nanbeige4.3-Abliterated-Q6_K_XL.gguf.json",
-        "Nanbeige\\Nanbeige4.3-3B-GGUF\\Nanbeige4.3-3B-Q6_K.gguf.json"
-      ]
-    },
-    "gpt4chan-meme": {
-      "fits": true,
-      "apply": true,
-      "note": "GPT4chan 24B IQ4_XS (mradermacher), whole model on the 5080 at its full trained 32k context: ~40 tok/s (52 at 16k; auto-fit at 32k was 31). A base model: no chat template, no tool training. Unfiltered.",
-      "engine": null,
-      "load": {
-        "autoFit": false,
-        "contextLength": 32768,
-        "offloadRatio": 1,
-        "numParallelSessions": 1,
-        "offloadKVCacheToGpu": true,
-        "flashAttention": true,
-        "kCacheQuantizationType": "q8_0",
-        "vCacheQuantizationType": "q8_0",
-        "tryMmap": true,
-        "evalBatchSize": 2048,
-        "physicalBatchSize": 512,
-        "cpuThreadPoolSize": 6
-      },
-      "sampling": {
-        "temperature": 0.9,
-        "topK": 0,
-        "topP": 0.95,
-        "minP": 0.02,
-        "repeatPenalty": 1.05,
-        "presencePenalty": 0.05
-      },
-      "concrete": [
-        "mradermacher\\GPT4chan-24B-i1-GGUF\\GPT4chan-24B.i1-IQ4_XS.gguf.json"
-      ]
-    }
-  },
-  "basalt": {
-    "engine_release": "v0.9.0 (windows-x64, CUDA 13.0.2, min driver 580)",
-    "model_pack": "Qwen4-35B-A3B-abliterated-NVFP4.basalt (34.4 GB, SC117 abliterated; SHA-256 in basalt\\models\\SHA256SUMS.txt)",
-    "serve_flags": "--max-context 262144 --max-running 20 --kv nvfp4 --ple-io ram",
-    "sampling_flags": "--temperature 1 --top-k 20 --top-p 0.95 --min-p 0.01 --presence-penalty 0 --repetition-penalty 1",
-    "spec": "not passed: Basalt's own default drafter (MTP, --spec 8 for Qwen4). Measured fastest at 1, 8, 12, 16 and 20 agents.",
-    "kv_fallback": "int8",
-    "kv_fallback_flags": "--max-context 262144 --max-running 20 --kv int8 --ple-io ram",
-    "kv_note": "nvfp4 KV (4-bit) recall test passed 6/6 at 32k, 128k and 257k tokens (257k prefill 14 s), so it is the default. int8 stays as the fallback if long-context answers ever degrade (earlier int8 runs: 16 slots, 16 long = 818 tok/s with DFlash 2).",
-    "agents_panel": "kit's agents panel MAX_HELPERS is 19 (20 slots = the lead + 19 helpers).",
-    "external_api_model": { "entry": "Qwen 4 Optimal-B", "maxContextLength": 229376, "maxOutputTokens": 32768, "why": "keep maxContextLength = --max-context minus maxOutputTokens: Basalt refuses prompt+max_tokens over the context and Bionic compacts at 93.75% of maxContextLength" }
-  },
-  "gate_env": {
-    "KIT_BASALT_SLOTS": "20",
-    "KIT_BASALT_SPEC": "",
-    "KIT_BASALT_IDLE_MIN": "10"
-  },
-  "gate_env_optional": {
-    "KIT_BASALT_ARGS": "--kv nvfp4"
-  },
-  "gate_env_note": "kit --basalt (src\\gate.rs) compiles in --kv int8 --ple-io ram and appends KIT_BASALT_ARGS after them, so KIT_BASALT_ARGS=\"--kv nvfp4\" only works if Basalt takes the last of a repeated flag (unverified: check the command line at the top of basalt\\gate-basalt.log). KIT_BASALT_SPEC empty = no --spec = Basalt's default drafter. Defaults: KIT_BASALT_CONTEXT 262144, KIT_BASALT_PORT 8080, KIT_BASALT_INNER_PORT 8081.",
-  "measured": {
-    "unit": "combined tokens/s over all concurrent agents",
-    "source": "benchmark runs 2026-12-18..19 on the desktop (raw rows: bench\\results.jsonl, harness: bench\\*.py)",
-    "basalt_qwen4_35b_nvfp4_kv_16_slots": {
-      "agents": [1, 8, 12, 16],
-      "default_drafter": { "tok_s": [318, 764, 905, 1053], "long_round_16_agents": 942 },
-      "spec_4": { "tok_s": [305, 718, 770, 979], "long_round_16_agents": 879 },
-      "no_drafter": { "tok_s": [194, 677, 796, 953], "long_round_16_agents": 1165 }
-    },
-    "basalt_qwen4_35b_nvfp4_kv_20_slots_default_drafter": {
-      "chosen": true,
-      "agents": [1, 8, 12, 20],
-      "tok_s": [319, 598, 744, 1112],
-      "long_round_20_agents": 1163
-    },
-    "basalt_qwen4_35b_nvfp4_kv_24_slots_default_drafter": {
-      "agents": [1, 8, 12, 24],
-      "tok_s": [285, 659, 787, 1011],
-      "long_round_24_agents": 1131
-    },
-    "kv_recall_nvfp4": "6/6 at 32k, 128k and 257k tokens (257k prefill 14 s)",
-    "other_basalt_runs": {
-      "8_slots_spec_4_int8_kv_at_8_agents": 858,
-      "int8_kv_dflash2_1_stream": 362,
-      "int8_kv_dflash2_8_agents": "685-747",
-      "int8_kv_no_drafter_1_stream_and_8_agents": [200, 435]
-    },
-    "llama_cpp": {
-      "spark_optimal_16_agents": 686,
-      "spark_optimal_4_slots_older_config": 644,
-      "qwen_4_optimal_4_agents": 165,
-      "qwen_4_optimal_single": "86-94",
-      "mistral_5_nano_optimal_3_streams": 71,
-      "gpt4chan_meme_single": 40
-    },
-    "reading": "The default drafter beats no drafter at 1, 8, 12 and 16 agents (1053 vs 953 at 16) but not in the 16-agent long round (942 vs 1165). --spec 4 was slower than the default drafter at every measured point (979 vs 1053 at 16, 879 vs 942 long), so it is not passed. 20 slots chosen: 1112 combined at 20 agents (1163 in the 20-agent long round) vs 1011 / 1131 at 24 slots, whose single stream is also slower (285 vs 319)."
-  }
+    "schema":  1,
+    "name":  "desktop-rtx5080-16gb",
+    "status":  "measured",
+    "comment":  "Every value below is what the desktop (RTX 5080 16 GB, Ryzen 9 9900X, 64 GB RAM) runs today, tuned by benchmark 2026-12-11..19. Apply it to get the same settings without repeating the hours of tests: presets\\apply-preset.ps1 -Preset presets\\desktop-rtx5080-16gb.json. make-laptop-pack.ps1 refreshes the load/sampling values from the live hub model.yaml files each time it runs (see liveRefresh).",
+    "hardware":  {
+                     "gpu":  "NVIDIA GeForce RTX 5080 16 GB",
+                     "cpu":  "AMD Ryzen 9 9900X",
+                     "ram_gb":  64
+                 },
+    "models":  {
+                   "mistral-5-nano-optimal":  {
+                                                  "fits":  true,
+                                                  "apply":  true,
+                                                  "note":  "NemoChonk-Nano-95B-A7B Concise v2 Q3_K (~46 GB, routed experts in RAM, 6 GiB GPU expert cache; 8 GiB was no better, 10 GiB collapsed to 11 tok/s; 10 threads, 12/16 slower; 3 slots on one shared KV pool = 71 tok/s combined). Engine 2.89.0 hangs loading it, so it stays on 2.87.1.",
+                                                  "engine":  {
+                                                                 "name":  "llama.cpp-win-x86_64-nvidia-cuda-avx2",
+                                                                 "version":  "2.87.1"
+                                                             },
+                                                  "load":  {
+                                                               "autoFit":  false,
+                                                               "contextLength":  262144,
+                                                               "offloadRatio":  1,
+                                                               "numParallelSessions":  3,
+                                                               "offloadKVCacheToGpu":  true,
+                                                               "flashAttention":  true,
+                                                               "kCacheQuantizationType":  "q8_0",
+                                                               "vCacheQuantizationType":  "q8_0",
+                                                               "tryMmap":  false,
+                                                               "keepModelInMemory":  false,
+                                                               "evalBatchSize":  2048,
+                                                               "physicalBatchSize":  512,
+                                                               "cpuThreadPoolSize":  10,
+                                                               "moeCacheMiB":  6144,
+                                                               "numCpuExpertLayersRatio":  1
+                                                           },
+                                                  "sampling":  {
+                                                                   "temperature":  1,
+                                                                   "topK":  0,
+                                                                   "topP":  1,
+                                                                   "minP":  0.005,
+                                                                   "repeatPenalty":  1.02,
+                                                                   "presencePenalty":  0.05,
+                                                                   "reasoningBudgetTokens":  8192
+                                                               },
+                                                  "concrete":  [
+                                                                   "detectivevoke\\Mistral-5-Nano-Concise-GGUF\\Mistral-5-Nano-Concise-v2-Q3_K-00001-of-00002.gguf.json"
+                                                               ]
+                                              },
+                   "qwen-4-optimal":  {
+                                          "fits":  true,
+                                          "apply":  true,
+                                          "note":  "Qwen4-35B-A3B abliterated GSQ-RCO IQ3_XXS on llama.cpp: ub512 + 4 slots = 86 tok/s single, 165 combined at 4 at once (engine 2.89.0 is +14-17% over 2.87). The Basalt build of the same model is the fast path (see basalt section).",
+                                          "engine":  {
+                                                         "name":  "llama.cpp-win-x86_64-nvidia-cuda-avx2",
+                                                         "version":  "2.89.0"
+                                                     },
+                                          "load":  {
+                                                       "autoFit":  true,
+                                                       "contextLength":  131072,
+                                                       "autoFitMinContextLength":  131072,
+                                                       "numParallelSessions":  4,
+                                                       "useUnifiedKvCache":  true,
+                                                       "offloadKVCacheToGpu":  true,
+                                                       "flashAttention":  true,
+                                                       "kCacheQuantizationType":  "q8_0",
+                                                       "vCacheQuantizationType":  "q8_0",
+                                                       "tryMmap":  true,
+                                                       "evalBatchSize":  2048,
+                                                       "physicalBatchSize":  512,
+                                                       "cpuThreadPoolSize":  10
+                                                   },
+                                          "load_raw":  {
+                                                           "llm.load.llama.speculativeDecoding.draftMtp":  false,
+                                                           "llm.load.llama.speculativeDecoding.draftSimple":  false,
+                                                           "llm.load.llama.speculativeDecoding.draftDflashSidecar":  false,
+                                                           "llm.load.llama.speculativeDecoding.draftDsparkSidecar":  false,
+                                                           "llm.load.llama.speculativeDecoding.draftMtpSidecar":  false,
+                                                           "llm.load.llama.speculativeDecoding.draftModel":  "",
+                                                           "llm.load.llama.speculativeDecoding.draftMaxTokens":  2,
+                                                           "llm.load.llama.speculativeDecoding.draftMinTokens":  0,
+                                                           "llm.load.llama.speculativeDecoding.draftMinContinueProbability":  0
+                                                       },
+                                          "sampling":  {
+                                                           "temperature":  1,
+                                                           "topK":  20,
+                                                           "topP":  0.95,
+                                                           "minP":  0.01,
+                                                           "repeatPenalty":  1,
+                                                           "presencePenalty":  0,
+                                                           "reasoningBudgetTokens":  32768
+                                                       },
+                                          "concrete":  [
+                                                           "SC117\\Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF\\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf.json"
+                                                       ]
+                                      },
+                   "spark-optimal":  {
+                                         "fits":  true,
+                                         "apply":  true,
+                                         "note":  "Spark X2.6 4B abliterated FIT QUALITY-3G Q5_K_M (dense, 3.0 GB) entirely on the GPU. q8_0 KV (6/6 recall at 32k/64k/120k, same speed as f16 deep into long tasks, half the VRAM), 12 slots on one shared 384k pool, no drafter (DSpark helps only at 1-2 streams). 686 tok/s combined at 16 agents.",
+                                         "engine":  {
+                                                        "name":  "llama.cpp-win-x86_64-nvidia-cuda13-avx2",
+                                                        "version":  "2.89.0"
+                                                    },
+                                         "load":  {
+                                                      "autoFit":  false,
+                                                      "contextLength":  393216,
+                                                      "offloadRatio":  1,
+                                                      "numParallelSessions":  12,
+                                                      "offloadKVCacheToGpu":  true,
+                                                      "flashAttention":  true,
+                                                      "kCacheQuantizationType":  "q8_0",
+                                                      "vCacheQuantizationType":  "q8_0",
+                                                      "tryMmap":  true,
+                                                      "evalBatchSize":  2048,
+                                                      "physicalBatchSize":  512,
+                                                      "cpuThreadPoolSize":  6
+                                                  },
+                                         "sampling":  {
+                                                          "temperature":  1,
+                                                          "topK":  0,
+                                                          "topP":  0.95,
+                                                          "minP":  0,
+                                                          "repeatPenalty":  1.02,
+                                                          "presencePenalty":  0.05,
+                                                          "reasoningBudgetTokens":  8192
+                                                      },
+                                         "concrete":  [
+
+                                                      ]
+                                     },
+                   "nanbeige-optimal":  {
+                                            "fits":  true,
+                                            "apply":  true,
+                                            "note":  "Nanbeige4.3-3B abliterated Q6_K_XL. Reasons at great length: reasoning budget 32768, Preserve Thinking off by default (a custom field in the hub yaml).",
+                                            "engine":  null,
+                                            "load":  {
+                                                         "autoFit":  false,
+                                                         "contextLength":  92160,
+                                                         "offloadRatio":  1,
+                                                         "numParallelSessions":  1,
+                                                         "offloadKVCacheToGpu":  true,
+                                                         "flashAttention":  true,
+                                                         "kCacheQuantizationType":  "q8_0",
+                                                         "vCacheQuantizationType":  "q8_0",
+                                                         "tryMmap":  true,
+                                                         "keepModelInMemory":  false,
+                                                         "evalBatchSize":  2048,
+                                                         "physicalBatchSize":  512,
+                                                         "cpuThreadPoolSize":  6
+                                                     },
+                                            "sampling":  {
+                                                             "temperature":  0.6,
+                                                             "topK":  20,
+                                                             "topP":  0.95,
+                                                             "minP":  0,
+                                                             "repeatPenalty":  1,
+                                                             "presencePenalty":  0,
+                                                             "reasoningBudgetTokens":  32768
+                                                         },
+                                            "concrete":  [
+                                                             "onemunanoyo\\Nanbeige4.3-3B-Abliterated-GGUF\\Nanbeige4.3-Abliterated-Q6_K_XL.gguf.json",
+                                                             "Nanbeige\\Nanbeige4.3-3B-GGUF\\Nanbeige4.3-3B-Q6_K.gguf.json"
+                                                         ]
+                                        },
+                   "gpt4chan-meme":  {
+                                         "fits":  true,
+                                         "apply":  true,
+                                         "note":  "GPT4chan 24B IQ4_XS (mradermacher), whole model on the 5080 at its full trained 32k context: ~40 tok/s (52 at 16k; auto-fit at 32k was 31). A base model: no chat template, no tool training. Unfiltered.",
+                                         "engine":  null,
+                                         "load":  {
+                                                      "autoFit":  false,
+                                                      "contextLength":  32768,
+                                                      "offloadRatio":  1,
+                                                      "numParallelSessions":  1,
+                                                      "offloadKVCacheToGpu":  true,
+                                                      "flashAttention":  true,
+                                                      "kCacheQuantizationType":  "q8_0",
+                                                      "vCacheQuantizationType":  "q8_0",
+                                                      "tryMmap":  true,
+                                                      "evalBatchSize":  2048,
+                                                      "physicalBatchSize":  512,
+                                                      "cpuThreadPoolSize":  6
+                                                  },
+                                         "sampling":  {
+                                                          "temperature":  0.9,
+                                                          "topK":  0,
+                                                          "topP":  0.95,
+                                                          "minP":  0.02,
+                                                          "repeatPenalty":  1.05,
+                                                          "presencePenalty":  0.05
+                                                      },
+                                         "concrete":  [
+                                                          "mradermacher\\GPT4chan-24B-i1-GGUF\\GPT4chan-24B.i1-IQ4_XS.gguf.json"
+                                                      ]
+                                     }
+               },
+    "basalt":  {
+                   "engine_release":  "v0.9.0 (windows-x64, CUDA 13.0.2, min driver 580)",
+                   "model_pack":  "Qwen4-35B-A3B-abliterated-NVFP4.basalt (34.4 GB, SC117 abliterated; SHA-256 in basalt\\models\\SHA256SUMS.txt)",
+                   "serve_flags":  "--max-context 262144 --max-running 20 --kv nvfp4 --ple-io ram",
+                   "sampling_flags":  "--temperature 1 --top-k 20 --top-p 0.95 --min-p 0.01 --presence-penalty 0 --repetition-penalty 1",
+                   "spec":  "not passed: Basalt\u0027s own default drafter (MTP, --spec 8 for Qwen4). Measured fastest at 1, 8, 12, 16 and 20 agents.",
+                   "kv_fallback":  "int8",
+                   "kv_fallback_flags":  "--max-context 262144 --max-running 20 --kv int8 --ple-io ram",
+                   "kv_note":  "nvfp4 KV (4-bit) recall test passed 6/6 at 32k, 128k and 257k tokens (257k prefill 14 s), so it is the default. int8 stays as the fallback if long-context answers ever degrade (earlier int8 runs: 16 slots, 16 long = 818 tok/s with DFlash 2).",
+                   "agents_panel":  "kit\u0027s agents panel MAX_HELPERS is 19 (20 slots = the lead + 19 helpers).",
+                   "external_api_model":  {
+                                              "entry":  "Qwen 4 Optimal-B",
+                                              "maxContextLength":  229376,
+                                              "maxOutputTokens":  32768,
+                                              "why":  "keep maxContextLength = --max-context minus maxOutputTokens: Basalt refuses prompt+max_tokens over the context and Bionic compacts at 93.75% of maxContextLength"
+                                          }
+               },
+    "gate_env":  {
+                     "KIT_BASALT_SLOTS":  "20",
+                     "KIT_BASALT_SPEC":  "",
+                     "KIT_BASALT_IDLE_MIN":  "10"
+                 },
+    "gate_env_optional":  {
+                              "KIT_BASALT_ARGS":  "--kv nvfp4"
+                          },
+    "gate_env_note":  "kit --basalt (src\\gate.rs) compiles in --kv int8 --ple-io ram and appends KIT_BASALT_ARGS after them, so KIT_BASALT_ARGS=\"--kv nvfp4\" only works if Basalt takes the last of a repeated flag (unverified: check the command line at the top of basalt\\gate-basalt.log). KIT_BASALT_SPEC empty = no --spec = Basalt\u0027s default drafter. Defaults: KIT_BASALT_CONTEXT 262144, KIT_BASALT_PORT 8080, KIT_BASALT_INNER_PORT 8081.",
+    "measured":  {
+                     "unit":  "combined tokens/s over all concurrent agents",
+                     "source":  "benchmark runs 2026-12-18..19 on the desktop (raw rows: bench\\results.jsonl, harness: bench\\*.py)",
+                     "basalt_qwen4_35b_nvfp4_kv_16_slots":  {
+                                                                "agents":  [
+                                                                               1,
+                                                                               8,
+                                                                               12,
+                                                                               16
+                                                                           ],
+                                                                "default_drafter":  {
+                                                                                        "tok_s":  [
+                                                                                                      318,
+                                                                                                      764,
+                                                                                                      905,
+                                                                                                      1053
+                                                                                                  ],
+                                                                                        "long_round_16_agents":  942
+                                                                                    },
+                                                                "spec_4":  {
+                                                                               "tok_s":  [
+                                                                                             305,
+                                                                                             718,
+                                                                                             770,
+                                                                                             979
+                                                                                         ],
+                                                                               "long_round_16_agents":  879
+                                                                           },
+                                                                "no_drafter":  {
+                                                                                   "tok_s":  [
+                                                                                                 194,
+                                                                                                 677,
+                                                                                                 796,
+                                                                                                 953
+                                                                                             ],
+                                                                                   "long_round_16_agents":  1165
+                                                                               }
+                                                            },
+                     "basalt_qwen4_35b_nvfp4_kv_20_slots_default_drafter":  {
+                                                                                "chosen":  true,
+                                                                                "agents":  [
+                                                                                               1,
+                                                                                               8,
+                                                                                               12,
+                                                                                               20
+                                                                                           ],
+                                                                                "tok_s":  [
+                                                                                              319,
+                                                                                              598,
+                                                                                              744,
+                                                                                              1112
+                                                                                          ],
+                                                                                "long_round_20_agents":  1163
+                                                                            },
+                     "basalt_qwen4_35b_nvfp4_kv_24_slots_default_drafter":  {
+                                                                                "agents":  [
+                                                                                               1,
+                                                                                               8,
+                                                                                               12,
+                                                                                               24
+                                                                                           ],
+                                                                                "tok_s":  [
+                                                                                              285,
+                                                                                              659,
+                                                                                              787,
+                                                                                              1011
+                                                                                          ],
+                                                                                "long_round_24_agents":  1131
+                                                                            },
+                     "kv_recall_nvfp4":  "6/6 at 32k, 128k and 257k tokens (257k prefill 14 s)",
+                     "other_basalt_runs":  {
+                                               "8_slots_spec_4_int8_kv_at_8_agents":  858,
+                                               "int8_kv_dflash2_1_stream":  362,
+                                               "int8_kv_dflash2_8_agents":  "685-747",
+                                               "int8_kv_no_drafter_1_stream_and_8_agents":  [
+                                                                                                200,
+                                                                                                435
+                                                                                            ]
+                                           },
+                     "llama_cpp":  {
+                                       "spark_optimal_16_agents":  686,
+                                       "spark_optimal_4_slots_older_config":  644,
+                                       "qwen_4_optimal_4_agents":  165,
+                                       "qwen_4_optimal_single":  "86-94",
+                                       "mistral_5_nano_optimal_3_streams":  71,
+                                       "gpt4chan_meme_single":  40
+                                   },
+                     "reading":  "The default drafter beats no drafter at 1, 8, 12 and 16 agents (1053 vs 953 at 16) but not in the 16-agent long round (942 vs 1165). --spec 4 was slower than the default drafter at every measured point (979 vs 1053 at 16, 879 vs 942 long), so it is not passed. 20 slots chosen: 1112 combined at 20 agents (1163 in the 20-agent long round) vs 1011 / 1131 at 24 slots, whose single stream is also slower (285 vs 319)."
+                 },
+    "liveRefresh":  [
+                        "mistral-5-nano-optimal.autoFit: true -\u003e false",
+                        "mistral-5-nano-optimal.contextLength: 65536 -\u003e 262144",
+                        "mistral-5-nano-optimal.tryMmap: true -\u003e false",
+                        "mistral-5-nano-optimal.numCpuExpertLayersRatio: 0 -\u003e 1"
+                    ]
 }

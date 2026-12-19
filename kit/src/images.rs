@@ -542,6 +542,13 @@ enum Back {
     Skip,
 }
 
+static LLAMA_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Loading back is held off while a llama-server.exe runs, for the Basalt gate (`skip_loaded`) only.
+fn load_blocked(skip_loaded: bool, llama_running: bool) -> bool {
+    skip_loaded && llama_running
+}
+
 fn back_step(cur: Option<bool>, skip_loaded: bool) -> Back {
     match cur {
         None => Back::Load,
@@ -583,6 +590,15 @@ pub(crate) fn restore_llms(list: Vec<Llm>, log: fn(&str), gamecheck: bool, exemp
         }
         Restore::Load => GAME_LOGGED.store(false, Ordering::Relaxed),
     }
+    // the Basalt gate: a llama-server.exe is running (the user's model, or one still exiting), so loading the old
+    // models back could put two big ones in memory (69 GB in 61.7 GB RAM froze the PC). Keep them listed for the next pass.
+    if load_blocked(skip_loaded, running("llama-server.exe")) {
+        if !LLAMA_LOGGED.swap(true, Ordering::Relaxed) {
+            log(&format!("llama-server.exe runs: keeping {} unloaded until it ends", list.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        return list;
+    }
+    LLAMA_LOGGED.store(false, Ordering::Relaxed);
     let now = loaded_llms().unwrap_or_default();
     let mut it = list.into_iter();
     while let Some(m) = it.next() {
@@ -2118,6 +2134,17 @@ fn handle(mut s: TcpStream, token: &str) {
                 _ => respond(&mut s, 400, "text/plain", b"bad run or slot", ""),
             }
         }
+        // Bionic's Loaded Instances page (mod basalt-instances.js): eject / load the Basalt model behind the gate. The gate
+        // only takes JSON POSTs (a page can't send those), so the page asks here, behind this server's token.
+        ("GET", "/kit/basalt-stop") | ("GET", "/kit/basalt-start") => {
+            let what = if p.ends_with("stop") { "/gate/stop" } else { "/gate/start" };
+            let port = crate::basalt::switch().map_or(crate::basalt::DEFAULT_PORT, |sw| sw.port);
+            match crate::http::request(port, "POST", what, Some("{}"), Duration::from_secs(if what == "/gate/stop" { 30 } else { 150 })) {
+                Ok((code, _)) if code < 300 => respond(&mut s, 204, "text/plain", b"", ""),
+                Ok((code, body)) => respond(&mut s, 502, "text/plain", format!("gate answered {code}: {body}").as_bytes(), ""),
+                Err(e) => respond(&mut s, 502, "text/plain", format!("gate unreachable: {e}").as_bytes(), ""),
+            }
+        }
         ("GET", "/kit/open") => {
             let run = req.param("run").unwrap_or_default();
             let dir = crate::data_dir().join("agents").join(&run);
@@ -2282,7 +2309,7 @@ pub fn serve() {
     std::thread::spawn(|| {
         let dir = crate::data_dir().join("agents");
         let path = dir.join("gpu.js");
-        let mut last_key = (0u32, 0usize, 0u64, 0u32, 0u64);
+        let mut last_key = (0u32, 0usize, 0u64, 0u32, 0u64, 0u32);
         let mut last_model: Option<crate::agents::ModelStatus> = None;
         let mut last_write = Instant::now() - Duration::from_secs(60);
         let (mut watch, mut model) = (crate::agents::ModelWatch::default(), None);
@@ -2291,7 +2318,7 @@ pub fn serve() {
         // while it is the model server, and `btps` its live decode rate (asked every second only while it decodes)
         let meter_path = dir.join("tokens.json");
         let mut meter = crate::meter::Meter::load(std::fs::read_to_string(&meter_path).ok().as_deref(), crate::meter::day_of(&crate::sys::local_time()));
-        let (mut slog, mut bport, mut btps) = (None::<std::path::PathBuf>, None::<u16>, 0.0f32);
+        let (mut slog, mut bport, mut btps, mut brun) = (None::<std::path::PathBuf>, None::<u16>, 0.0f32, 0u32);
         // The gate (`kit --basalt`, its own process): what Bionic's external Basalt entry will run, known while Basalt
         // is stopped too, so the panel shows that backend's slots instead of nothing. `gate_part` is its piece of
         // gpu.js ("" = no gate, or a llama.cpp model is loaded and wins), `gname` Bionic's name for the entry (cached
@@ -2336,16 +2363,19 @@ pub fn serve() {
                 Some(p) if tick % 5 == 0 || btps > 0.1 => match crate::basalt::generation(p) {
                     Some(g) => {
                         meter.basalt(model.as_ref().map_or("", |m| m.id.as_str()), g.written);
+                        brun = g.running;
                         g.tok_s
                     }
                     None => {
                         meter.basalt_gone();
+                        brun = 0;
                         0.0
                     }
                 },
                 Some(_) => btps,
                 None => {
                     meter.basalt_gone();
+                    brun = 0;
                     0.0
                 }
             });
@@ -2355,7 +2385,7 @@ pub fn serve() {
                     meter.save_failed(); // try again next second
                 }
             }
-            let key = ((tps * 10.0).round() as u32, slots, tokens / 512, (btps * 10.0).round() as u32, meter.today);
+            let key = ((tps * 10.0).round() as u32, slots, tokens / 512, (btps * 10.0).round() as u32, meter.today, brun);
             let busy = tps > 0.1 || btps > 0.1;
             if key != last_key || model != last_model || gate_part != last_gate_part || (busy && last_write.elapsed() >= Duration::from_secs(4)) || last_write.elapsed() >= Duration::from_secs(15) {
                 let _ = std::fs::create_dir_all(&dir);
@@ -2366,7 +2396,7 @@ pub fn serve() {
                 // a Basalt server adds its engine, context, KV pool and lead flag (empty for llama.cpp)
                 let extra = model.as_ref().map(crate::agents::gpu_js_extra).unwrap_or_default();
                 let body = format!(
-                    "window.__kitGpu = {{\"tps\":{:.1},\"slots\":{},\"tokens\":{},\"updated\":{},\"loadedModel\":{},\"parallel\":{},\"pool\":{},\"btps\":{:.1},\"today\":{}{}{}{}}};\n",
+                    "window.__kitGpu = {{\"tps\":{:.1},\"slots\":{},\"tokens\":{},\"updated\":{},\"loadedModel\":{},\"parallel\":{},\"pool\":{},\"btps\":{:.1},\"brun\":{},\"today\":{}{}{}{}}};\n",
                     tps,
                     slots,
                     tokens,
@@ -2375,6 +2405,7 @@ pub fn serve() {
                     parallel,
                     pool,
                     btps,
+                    brun,
                     meter.today,
                     extra,
                     gate_part,
@@ -2856,6 +2887,13 @@ mod tests {
         assert_eq!(back_step(Some(true), true), Back::Skip, "the gate: loaded already, leave it");
         assert_eq!(back_step(Some(false), false), Back::Skip, "answering: leave it");
         assert_eq!(back_step(Some(false), true), Back::Skip);
+    }
+
+    #[test]
+    fn the_gate_loads_nothing_back_while_a_llama_server_runs() {
+        assert!(load_blocked(true, true));
+        assert!(!load_blocked(true, false));
+        assert!(!load_blocked(false, true), "Images: its own rules");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # Starts Basalt v0.9.0 with SC117's abliterated Qwen4-35B-A3B NVFP4 pack, local only (127.0.0.1:8080).
 # Run it yourself from PowerShell:  & "C:\Users\Huntress\.lmstudio\basalt\start-basalt.ps1"
 # Extra flags pass through, e.g. no drafter:  & "...\start-basalt.ps1" --spec 0
-# Slots (--max-running), default 20:       $env:KIT_BASALT_SLOTS = 16
+# Slots (--max-running), default 5:       $env:KIT_BASALT_SLOTS = 16
 # KV cache, default nvfp4 (int8 = trusty): $env:KIT_BASALT_KV = "int8"
 # The lead chat is NOT on Basalt, so all slots go to kit's helper agents (default: the lead keeps one slot):
 #                                          $env:KIT_BASALT_LEAD = "other"
@@ -39,7 +39,7 @@ if ($gate -and $gate.phase) {
   }
   return
 }
-$slots  = if ($env:KIT_BASALT_SLOTS) { [int]$env:KIT_BASALT_SLOTS } else { 20 }   # tuned 2026-12-19: 20 slots peak
+$slots  = if ($env:KIT_BASALT_SLOTS) { [int]$env:KIT_BASALT_SLOTS } else { 5 }   # 2026-12-19: 20 peaked short-context; 10 then 5 (lead + 4) after RAM ran out in a real swarm
 $kv     = if ($env:KIT_BASALT_KV) { $env:KIT_BASALT_KV } else { "nvfp4" }               # nvfp4 = int8 on hard recall, +7% speed
 # cuBLAS 13 DLLs Basalt needs: LM Studio already ships them with its CUDA 13 engine
 $env:PATH = "C:\Users\Huntress\.lmstudio\extensions\backends\vendor\win-llama-cuda13-vendor-v1;" + $env:PATH

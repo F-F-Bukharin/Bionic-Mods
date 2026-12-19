@@ -1,0 +1,22 @@
+{
+  "type": "model",
+  "owner": "local",
+  "name": "muse-glimmer-optimal",
+  "dependencies": [
+    {
+      "type": "model",
+      "purpose": "baseModel",
+      "modelKeys": [
+        "atomicchat/muse-glimmer-1.5-30b-uncensored-gguf"
+      ],
+      "sources": [
+        {
+          "type": "huggingface",
+          "user": "AtomicChat",
+          "repo": "Muse-Glimmer-1.5-30B-Uncensored-GGUF"
+        }
+      ]
+    }
+  ],
+  "revision": 1
+}

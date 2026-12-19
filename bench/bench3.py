@@ -46,6 +46,30 @@ def foreign_models(own_pid):
     return bad
 
 
+class GpuSampler(b2.VramSampler):
+    """1 Hz nvidia-smi: GPU utilization % and memory.used per phase (b2.phase() sets .level before conc1 / conc3 / hard...)."""
+    def __init__(self):
+        super().__init__()
+        self.util, self.mem = {}, {}
+
+    def run(self):
+        while not self.stop_ev.wait(1.0):
+            try:
+                o = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
+                                   capture_output=True, text=True, timeout=5).stdout.strip().split(",")
+                u, m = int(float(o[0])), int(float(o[1]))
+            except Exception:
+                continue
+            lv = self.level
+            self.peak[lv] = max(self.peak.get(lv, 0), m)
+            self.util.setdefault(lv, []).append(u)
+            self.mem.setdefault(lv, []).append(m)
+
+    def summary(self):
+        return {lv: {"util_avg": round(statistics.mean(v), 1), "util_max": max(v), "mem_avg_mib": int(statistics.mean(self.mem[lv])),
+                     "mem_peak_mib": max(self.mem[lv]), "n": len(v)} for lv, v in self.util.items()}
+
+
 class Watchdog(threading.Thread):
     def __init__(self, proc, floor, check_foreign=True):
         super().__init__(daemon=True)
@@ -253,7 +277,7 @@ def main():
             res["vram_after_load_mib"] = b2.gpu_mem()
             res["free_ram_gib_after_load"] = round(avail_gib(), 1)
             res["t_load_done"] = time.time()
-            b2.SAMPLER = b2.VramSampler(); b2.SAMPLER.start()
+            b2.SAMPLER = GpuSampler(); b2.SAMPLER.start()
             counts = measure(url, res, a, p.pid, logp)
             res["gpu"] = b2.gpu()
             res.update(b2.proc_mem(p.pid))
@@ -271,6 +295,7 @@ def main():
         if b2.SAMPLER:
             b2.SAMPLER.stop_ev.set()
             res["vram_peak_mib"] = b2.SAMPLER.peak
+            res["gpu_util"] = b2.SAMPLER.summary()
         p.terminate()
         try:
             p.wait(30)

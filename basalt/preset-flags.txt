@@ -1,5 +1,10 @@
 # Flags kit's Basalt gate adds or replaces at start (read once when `kit --basalt` starts).
-# 2026-12-19 safety margins after the Basalt + llama.cpp VRAM overload:
-#  --ram-reserve-mib 12288  : leave 12 GB of RAM free for Windows and apps (Basalt default 2048)
-#  --vram-reserve-mib 1536  : leave 1.5 GB of VRAM spare (Basalt default on Windows 700)
---ram-reserve-mib 12288 --vram-reserve-mib 1536
+# 2026-12-19 evening, user: "use everything, max performance". The gate now prevents the earlier freeze itself
+# (hard yield in ~1 s, no reload beside a new llama-server, room check), so the extra margins come back down:
+#  --ram-reserve-mib 3072  : leave 3 GB of RAM free (user: "trust me"; 6144 stopped helper requests at ~5.9 GB free on the first live swarm run; was 12288 before that; Basalt default 2048)
+#  --vram-reserve-mib 700  : Basalt's Windows default (user: back to the default; 1024 was a guard for a while). 300 crashed the engine mid-batch (0xE06D7363 in its batch window,
+#                           2026-12-19 16:48, first 4-helper swarm); 600 and 1536 were stable. Was 300.
+#  --max-running 5        : 5 slots = lead + 4 helpers (user, after the first 9-helper swarm ran RAM out: other programs grew ~10 GB). Before: 10 slots = lead + 9 helpers (user, after the deep-context test: past ~500k filled, 20 agents
+#                           queue and fall to ~50 tok/s combined; fewer, roomier helpers are more reliable). Was 20.
+# Previous values: --ram-reserve-mib 12288 --vram-reserve-mib 1536 (--max-running 20 from KIT_BASALT_SLOTS)
+--ram-reserve-mib 3072 --vram-reserve-mib 700 --max-running 5

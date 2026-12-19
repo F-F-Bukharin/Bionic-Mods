@@ -26,8 +26,8 @@
 //! Switches (environment, read once): KIT_BASALT_PORT (8080), KIT_BASALT_INNER_PORT (8081), KIT_BASALT_IDLE_MIN (10),
 //! KIT_BASALT_START_SECS (200), KIT_BASALT_SLOTS (20), KIT_BASALT_CONTEXT (262144), KIT_BASALT_SPEC (empty = no flag,
 //! Basalt's own default drafter; else passed as `--spec <n>`),KIT_BASALT_ARGS (extra flags), KIT_BASALT_ROOT,
-//! KIT_BASALT_MODEL, KIT_BASALT_HOLD_SECS (270: a held request gets a 503 "still loading, send again" past this while
-//! the start goes on, inside Bionic's 300 s header wait; 0 = wait for the start's end, the start running on the
+//! KIT_BASALT_MODEL, KIT_BASALT_HOLD_SECS (230: a held request gets a 503 "still loading, send again" past this while
+//! the start goes on, inside Bionic's 240 s abort; 0 = wait for the start's end, the start running on the
 //! request's thread), KIT_BASALT_FS_EXEMPT_EXTRA (more exe names for the list below, comma-separated),
 //! KIT_BASALT_FS_EXEMPT (foreground processes whose fullscreen isn't a game, images::FS_EXEMPT: Bionic, Claude, editors, terminals and the
 //! browsers; 0 = none), and =0 turns off: KIT_BASALT_UNLOAD, KIT_BASALT_RESTORE, KIT_BASALT_GAMECHECK,
@@ -39,10 +39,10 @@
 //!   again at once).
 //! - KIT_BASALT_KEEPLOADED: loading back leaves a model `lms ps` shows loaded alone (old: an idle one is reloaded).
 //! - KIT_BASALT_YIELD: a Bionic model loaded while Basalt is up and idle stops Basalt (both wouldn't fit in VRAM).
-//! - KIT_BASALT_YIELD_HARD: a llama-server.exe that starts while Basalt starts or runs stops Basalt within one tick
-//!   (5 s), mid-generation too (`/pause` waits 3 s, then the job ends it); the lms check also stops a busy Basalt.
+//! - KIT_BASALT_YIELD_HARD: a llama-server.exe that starts while Basalt starts or runs stops Basalt within 1 s
+//!   (a process-list read per second), mid-generation too (`/pause` waits 3 s, then the job ends it); the lms check also stops a busy Basalt.
 //!   2026-12-19: Bionic's own subagents loaded the llama.cpp Qwen beside Basalt and the PC nearly hung.
-//! - KIT_BASALT_MIN_FREE_RAM_MIB (40000) / KIT_BASALT_MIN_FREE_VRAM_MIB (14000): after the unload, a start is refused
+//! - KIT_BASALT_MIN_FREE_RAM_MIB (36000) / KIT_BASALT_MIN_FREE_VRAM_MIB (14000): after the unload, a start is refused
 //!   (503, logged) while less is free (re-measured for up to 10 s; 0 = no check; unmeasurable = skipped and logged).
 //! - KIT_BASALT_WATCHCLIENT: a client that hangs up before Basalt's first byte cancels the request upstream.
 //! - KIT_BASALT_STRICT: POSTs with `Origin: null` are refused, and the work and /gate/* POSTs need
@@ -288,7 +288,7 @@ impl Cfg {
         let (spec, extra) = (var("KIT_BASALT_SPEC"), var("KIT_BASALT_ARGS"));
         let flags = Flags { kv: &kv, ple_io: &ple_io, spec: spec.as_deref(), preset: preset.as_deref(), extra: extra.as_deref() };
         let args = basalt_args(&model, inner, num("KIT_BASALT_CONTEXT", 262_144), num("KIT_BASALT_SLOTS", 20), &flags);
-        let hold = num("KIT_BASALT_HOLD_SECS", 270);
+        let hold = num("KIT_BASALT_HOLD_SECS", 230);
         let fs_exempt = images::fs_exempt_list(var("KIT_BASALT_FS_EXEMPT").as_deref(), var("KIT_BASALT_FS_EXEMPT_EXTRA").as_deref());
         // cuBLAS 13 DLLs: LM Studio's CUDA 13 engine ships them
         let vendor = home.join(r".lmstudio\extensions\backends\vendor\win-llama-cuda13-vendor-v1");
@@ -325,7 +325,9 @@ impl Cfg {
             yield_llm: on("KIT_BASALT_YIELD"),
             yield_hard: on("KIT_BASALT_YIELD_HARD"),
             // Basalt's working set measured ~35.7 GB (its pinned RAM included); apps take 15-20 GB of the 61.7 GB
-            min_free_ram_mib: num("KIT_BASALT_MIN_FREE_RAM_MIB", 40_000),
+            // 36 GB: Basalt's Qwen pack holds ~33 GB of RAM once loaded, plus its own 3 GB reserve (was 40 GB, which refused
+            // restarts at 35-38 GB free on 2026-12-19 and failed two helpers)
+            min_free_ram_mib: num("KIT_BASALT_MIN_FREE_RAM_MIB", 36_000),
             // the RTX 5080 has 16 303 MiB and shows ~15 180 free with nothing loaded: 15 500 would refuse every start.
             // Basalt holds ~15 GB with --vram-reserve-mib; 14 000 still catches a second model (or a game) on the GPU.
             min_free_vram_mib: num("KIT_BASALT_MIN_FREE_VRAM_MIB", 14_000),
@@ -762,6 +764,15 @@ impl Gate {
         if !cfg.exe.is_file() {
             return Err(format!("Basalt not found at {}", cfg.exe.display()));
         }
+        if cfg.yield_hard {
+            // the llama-server.exe running now is the baseline; any other one from here on (the unload and the room
+            // check below take seconds) is a model loaded beside Basalt. Armed BEFORE the unload, so one that starts
+            // or is mid-load in that window is not counted as the baseline.
+            let mut g = self.lock();
+            let St { llama_base, .. } = &mut *g;
+            images::pids_of("llama-server.exe", llama_base);
+            g.llama_watch = true;
+        }
         if cfg.unload {
             let mut freed = Vec::new();
             let r = images::unload_llms(&mut freed, log_global);
@@ -779,15 +790,13 @@ impl Gate {
         if stop_req() {
             return Err("Basalt's start was stopped".into());
         }
-        self.check_room()?;
-        if cfg.yield_hard {
-            // the llama-server.exe still running now (one the unload left exiting) is the baseline; any other one
-            // that shows up from here on is a model loaded beside Basalt
-            let mut g = self.lock();
-            let St { llama_base, .. } = &mut *g;
-            images::pids_of("llama-server.exe", llama_base);
-            g.llama_watch = true;
+        if cfg.unload {
+            self.llama_gone()?;
+            if stop_req() {
+                return Err("Basalt's start was stopped".into());
+            }
         }
+        self.check_room()?;
         self.log(&format!("starting Basalt: {} {}", cfg.exe.display(), cfg.args.join(" ")));
         let mut run = spawn(cfg)?;
         drop(gpu); // basalt.exe runs now: the Images server's check sees it
@@ -814,6 +823,29 @@ impl Gate {
                 return Err(format!("Basalt didn't load within {} s", cfg.start_timeout.as_secs()));
             }
             std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// After the unload no llama-server.exe may be alive (a model of the user's, or one still exiting): Basalt beside a
+    /// llama model froze the PC. Waits up to 10 s for the unloaded ones to exit, then refuses the start.
+    fn llama_gone(&self) -> Result<(), String> {
+        let t0 = Instant::now();
+        let mut now = Vec::new();
+        loop {
+            // an unreadable process list is not "gone", but it must not block every start either: logged, then go on
+            if !images::pids_of("llama-server.exe", &mut now) {
+                self.log("the process list couldn't be read: the llama-server.exe check was skipped");
+                return Ok(());
+            }
+            if now.is_empty() {
+                return Ok(());
+            }
+            if t0.elapsed() > Duration::from_secs(10) || self.lock().stop_req {
+                let e = format!("llama-server.exe (pid {}) still runs: Basalt won't load beside a llama.cpp model (two models in VRAM hang the PC); unload it, then send again", now[0]);
+                self.log(&format!("start refused: {e}"));
+                return Err(e);
+            }
+            std::thread::sleep(Duration::from_millis(500));
         }
     }
 
@@ -976,17 +1008,33 @@ impl Gate {
     }
 
     /// One pass of the idle loop.
+    /// The hard yield, every second from `serve` (a process-list read, about a millisecond). True if it stopped Basalt.
+    fn hard_yield(&self) -> bool {
+        let Some(pid) = self.llama_appeared() else { return false };
+        let (phase, active) = {
+            let g = self.lock();
+            (g.phase.name(), g.active)
+        };
+        self.log(&format!(
+            "!!! llama-server.exe (pid {pid}) started while Basalt is {phase} with {active} request(s) in flight: two models in VRAM hang the PC. Stopping Basalt NOW (KIT_BASALT_YIELD_HARD=0 turns this off)"
+        ));
+        // Bionic's models are not loaded back: one is loading already. A stop during Starting only asks the start to
+        // end, so what it unloaded is dropped here, after it ended (or it would be loaded back beside the new model).
+        self.stop(HARD_YIELD, false, |_, st| matches!(st.phase, Phase::Starting | Phase::Running));
+        self.drop_unloaded(HARD_YIELD);
+        true
+    }
+
+    /// Forgets the models the gate unloaded (logged): the user's own model owns the GPU now.
+    fn drop_unloaded(&self, why: &str) {
+        let list = std::mem::take(&mut self.lock().unloaded);
+        if !list.is_empty() {
+            self.log(&format!("not loading {} back: {why}", list.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+    }
+
     fn tick(&self) {
-        if let Some(pid) = self.llama_appeared() {
-            let (phase, active) = {
-                let g = self.lock();
-                (g.phase.name(), g.active)
-            };
-            self.log(&format!(
-                "!!! llama-server.exe (pid {pid}) started while Basalt is {phase} with {active} request(s) in flight: two models in VRAM hang the PC. Stopping Basalt NOW (KIT_BASALT_YIELD_HARD=0 turns this off)"
-            ));
-            // Bionic's models are not loaded back: one is loading already
-            self.stop(HARD_YIELD, false, |_, st| matches!(st.phase, Phase::Starting | Phase::Running));
+        if self.hard_yield() {
             return;
         }
         let user_llm = self.user_llm_loaded();
@@ -1528,10 +1576,25 @@ pub fn serve() {
         gate.cfg.inner,
         gate.cfg.idle.map_or("off".to_string(), |d| format!("{} min", d.as_secs() / 60))
     ));
+    // every second the hard yield (cheap), every `cfg.tick` the whole pass. A panic is logged and the loop goes on:
+    // without it the idle stop and the hard yield would end silently.
     std::thread::spawn(move || {
+        let every = gate.cfg.tick.as_secs().max(1);
+        let mut n = 0u64;
         loop {
-            std::thread::sleep(gate.cfg.tick);
-            gate.tick();
+            std::thread::sleep(Duration::from_secs(1));
+            n += 1;
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if n % every == 0 {
+                    gate.tick();
+                } else {
+                    gate.hard_yield();
+                }
+            }));
+            if let Err(p) = r {
+                let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+                gate.log(&format!("!!! the tick thread panicked ({msg}); it goes on"));
+            }
         }
     });
     gate.accept(listener);
@@ -1990,6 +2053,23 @@ mod tests {
         }
         gate.tick(); // restore is off in tests: the list is let go, as the old path did
         assert!(gate.lock().unloaded.is_empty());
+    }
+
+    #[test]
+    fn a_hard_yield_drops_what_the_unload_took() {
+        let (gate, _port) = test_gate_with("hardyield", &[], None, |c| c.tick = Duration::from_secs(3600));
+        gate.lock().unloaded = vec![images::fake_llm("mistral"), images::fake_llm("other")];
+        gate.drop_unloaded(HARD_YIELD);
+        assert!(gate.lock().unloaded.is_empty(), "not left for the idle loop to load beside the new model");
+        gate.drop_unloaded(HARD_YIELD); // nothing listed: no panic, nothing logged
+    }
+
+    #[test]
+    fn the_hold_default_ends_before_bionic_aborts_at_240_s() {
+        // env unset in tests (an override would be the user's own choice)
+        if std::env::var_os("KIT_BASALT_HOLD_SECS").is_none() {
+            assert_eq!(Cfg::from_env().hold, Some(Duration::from_secs(230)));
+        }
     }
 
     #[test]

@@ -1,0 +1,66 @@
+# Muse Glimmer Optimal: AtomicChat's uncensored (refusal-direction edit) IQ3_XXS of meta-models/Muse-Glimmer-1.5-30B
+# (dense 30B, 52 layers: 39 sliding-window + 13 global, native context 1M, reasoning always on).
+# Tuned 2026-12-19 by benchmark (atlas\GLIMMER-BENCH-2026-12-19.md):
+# - Everything on the GPU (fit off, all layers), 384k shared context (393216) on 4 slots, q4_0 KV (Glimmer is made for a
+#   4-bit cache; q8_0 at 384k + drafter = 15.9 GB, too tight). VRAM ~15.3 GB after load, 15.4 peak: tight by design.
+# - DFlash drafter (satellitedown dflash Q4_0, 1.57 GB) at 3 draft tokens (user's pick: best at 4 agents).
+#   Measured at 384k: 91.9 / 128 / 159 / 189 tok/s combined at 1-4 agents (no drafter at 131k: 59 / 107 / 144 / 175).
+# - Recall 30/30, 0 decoys, at 245k and 362k depth; decode at that depth 82 and 72 tok/s with the drafter.
+# - Engine llama.cpp 2.89.0 CUDA 12 (engineOverride in .internal\model-data.json). No vision file downloaded.
+# Fallback for when a Basalt pack doesn't fit 16 GB (Basalt's Glimmer pack needs 14.6 GiB weights + drafter).
+model: local/muse-glimmer-optimal
+base:
+  - key: atomicchat/muse-glimmer-1.5-30b-uncensored-gguf
+    sources:
+      - type: huggingface
+        user: AtomicChat
+        repo: Muse-Glimmer-1.5-30B-Uncensored-GGUF
+metadataOverrides:
+  domain: llm
+  architectures:
+    - muse-glimmer
+  compatibilityTypes:
+    - gguf
+  paramsStrings:
+    - 30B
+  minMemoryUsageBytes: 12000000000
+  contextLengths:
+    - 1048576
+  vision: false
+  reasoning: true
+  trainedForToolUse: true
+config:
+  load:
+    fields:
+      - key: llm.load.llama.autoFit
+        value: false
+      - key: llm.load.contextLength
+        value: 393216
+      - key: llm.load.llama.acceleration.offloadRatio
+        value: 1
+      - key: llm.load.numParallelSessions
+        value: 4
+      - key: llm.load.useUnifiedKvCache
+        value: true
+      - key: llm.load.offloadKVCacheToGpu
+        value: true
+      - key: llm.load.llama.flashAttention
+        value: true
+      - key: llm.load.llama.kCacheQuantizationType
+        value: {"checked":true,"value":"q4_0"}
+      - key: llm.load.llama.vCacheQuantizationType
+        value: {"checked":true,"value":"q4_0"}
+      - key: llm.load.llama.tryMmap
+        value: true
+      - key: llm.load.llama.evalBatchSize
+        value: 2048
+      - key: llm.load.llama.physicalBatchSize
+        value: 512
+      - key: llm.load.llama.speculativeDecoding.draftMtp
+        value: false
+      - key: llm.load.llama.speculativeDecoding.draftModel
+        value: "satellitedown/muse-glimmer-1.5-30b-dflash-gguf/dflash-muse-glimmer-1.5-30b-q4_0.gguf"
+      - key: llm.load.llama.speculativeDecoding.draftMaxTokens
+        value: 3
+      - key: llm.load.llama.speculativeDecoding.draftMinTokens
+        value: 0

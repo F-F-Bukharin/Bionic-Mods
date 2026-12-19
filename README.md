@@ -27,7 +27,7 @@ those at the end.
 
 | Folder / file | What it is | Goes to |
 |---|---|---|
-| `kit\` | kit, the Rust MCP/helper (files, web, PowerShell, PC status, agents panel, Images server, Basalt hook, `kit --basalt` gate). `bin\kit.exe` = the desktop's deployed build (built 2026-12-19 01:06, 1900032 bytes; the "kit --basalt" gate is in this binary), `src\`, `Cargo.toml`, `Cargo.lock`, `assets\` (logos), `tools\`, docs (`BASALT-HOOK.md`, `dist\` READMEs and skills). No `target\`, no old `.exe` backups. | `%USERPROFILE%\.claude\mod-sources\qwen-kit\` |
+| `kit\` | kit, the Rust MCP/helper (files, web, PowerShell, PC status, agents panel, Images server, Basalt hook, `kit --basalt` gate). `bin\kit.exe` = the desktop's deployed build (built 2026-12-19 17:45, 2088960 bytes; the "kit --basalt" gate is in this binary), `src\`, `Cargo.toml`, `Cargo.lock`, `assets\` (logos), `tools\`, docs (`BASALT-HOOK.md`, `dist\` READMEs and skills). No `target\`, no old `.exe` backups. | `%USERPROFILE%\.claude\mod-sources\qwen-kit\` |
 | `bionic\Bionic's Mods\` | Bionic's mods: model picker (`images.js`), skill picker, theme engine and themes, `DESIGN.md` | `%USERPROFILE%\.lmstudio\apps\bionic\Bionic's Mods\` |
 | `image-gen\` | `chat-models.js` (which models the picker shows, in which order), `sessions.js`, `README.md`. **Not** `token.js` or `.sdkey`. | `%USERPROFILE%\.lmstudio\image-gen\` |
 | `hub\models\local\` | The 5 tuned hub entries: `mistral-5-nano-optimal`, `qwen-4-optimal`, `spark-optimal`, `nanbeige-optimal`, `gpt4chan-meme` (`model.yaml` + `manifest.json`). They point at models you download; the files are not here. | `%USERPROFILE%\.lmstudio\hub\models\local\` |

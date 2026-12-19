@@ -38,11 +38,27 @@ pub fn clean_path(p: &str) -> PathBuf {
     s.push_str(rest);
     if s == "~" || s.starts_with("~/") || s.starts_with("~\\") {
         if let Some(home) = std::env::var_os("USERPROFILE") {
-            let tail = s[1..].trim_start_matches(['/', '\\']).to_string();
+            let tail = slashes(s[1..].trim_start_matches(['/', '\\']));
             return PathBuf::from(home).join(tail);
         }
     }
-    PathBuf::from(s)
+    PathBuf::from(slashes(&s))
+}
+
+/// A path with Windows separators: `C:/a/b` and Git Bash's `/c/a/b` become `C:\a\b` (the Windows-folder check in
+/// `write` and every message then see one spelling).
+fn slashes(s: &str) -> String {
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') {
+        return format!("{}:\\{}", (b[1] as char).to_ascii_uppercase(), s[2..].trim_start_matches('/').replace('/', "\\"));
+    }
+    s.replace('/', "\\")
+}
+
+/// `p` as a helper with a project folder means it: cleaned, and resolved against `root` when it is relative
+/// (an absolute path stays as it is; `\x` keeps root's drive).
+pub fn at(root: &Path, p: &str) -> String {
+    root.join(clean_path(p)).to_string_lossy().into_owned()
 }
 
 fn io_why(p: &Path, e: &std::io::Error) -> String {
@@ -784,5 +800,15 @@ mod tests {
         assert_eq!(clean_path(" \"~/x\" "), PathBuf::from(&home).join("x"));
         assert_eq!(clean_path("%USERPROFILE%\\y"), PathBuf::from(format!("{home}\\y")));
         assert_eq!(clean_path("100%"), PathBuf::from("100%"));
+        // forward slashes, Git Bash drives, and a helper's project folder
+        assert_eq!(clean_path("C:/Users/x/a.txt"), PathBuf::from("C:\\Users\\x\\a.txt"));
+        assert_eq!(clean_path("/c/Users/x"), PathBuf::from("C:\\Users\\x"));
+        assert_eq!(clean_path("/d"), PathBuf::from("D:\\"));
+        assert_eq!(clean_path("src/main.rs"), PathBuf::from("src\\main.rs"));
+        let root = Path::new("C:\\proj");
+        assert_eq!(at(root, "src/main.rs"), "C:\\proj\\src\\main.rs");
+        assert_eq!(at(root, "."), "C:\\proj\\.");
+        assert_eq!(at(root, "D:/other/x"), "D:\\other\\x");
+        assert_eq!(at(root, "\\win"), "C:\\win");
     }
 }

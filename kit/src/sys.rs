@@ -98,9 +98,8 @@ fn take(s: &Sink, wait_until: Instant) -> Vec<u8> {
     s.0.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
 }
 
-/// Runs a program with no window, stdin closed, for at most `limit`; on time-out the whole
-/// process tree is stopped.
-pub fn exec(exe: &str, args: &[&str], cwd: Option<&Path>, limit: Duration) -> Result<Out, String> {
+/// Starts a program with no window and stdin closed; its output is pumped into the two sinks.
+fn launch(exe: &str, args: &[&str], cwd: Option<&Path>) -> Result<(std::process::Child, Sink, Sink), String> {
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
     if let Some(d) = cwd {
@@ -108,19 +107,23 @@ pub fn exec(exe: &str, args: &[&str], cwd: Option<&Path>, limit: Duration) -> Re
     }
     let mut child = cmd.spawn().map_err(|e| format!("couldn't start {exe}: {e}"))?;
     let (Some(so), Some(se)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
         return Err("no output pipes".into());
     };
-    let (so, se) = (pump(so), pump(se));
+    Ok((child, pump(so), pump(se)))
+}
+
+/// Waits for `child` at most `limit`; past it the whole process tree is stopped. (exit code, timed out).
+fn wait_limit(child: &mut std::process::Child, limit: Duration) -> Result<(Option<i32>, bool), String> {
     let start = Instant::now();
-    let mut timed_out = false;
-    let status = loop {
+    loop {
         match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
+            Ok(Some(s)) => return Ok((s.code(), false)),
             Ok(None) => {}
             Err(e) => return Err(e.to_string()),
         }
         if start.elapsed() >= limit {
-            timed_out = true;
             let _ = Command::new("taskkill")
                 .args(["/T", "/F", "/PID", &child.id().to_string()])
                 .stdout(Stdio::null())
@@ -128,12 +131,19 @@ pub fn exec(exe: &str, args: &[&str], cwd: Option<&Path>, limit: Duration) -> Re
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
             let _ = child.kill();
-            break child.wait().ok();
+            return Ok((child.wait().ok().and_then(|s| s.code()), true));
         }
         thread::sleep(Duration::from_millis(15));
-    };
+    }
+}
+
+/// Runs a program with no window, stdin closed, for at most `limit`; on time-out the whole
+/// process tree is stopped.
+pub fn exec(exe: &str, args: &[&str], cwd: Option<&Path>, limit: Duration) -> Result<Out, String> {
+    let (mut child, so, se) = launch(exe, args, cwd)?;
+    let (code, timed_out) = wait_limit(&mut child, limit)?;
     let until = Instant::now() + Duration::from_secs(1);
-    Ok(Out { code: status.and_then(|s| s.code()), stdout: take(&so, until), stderr: take(&se, until), timed_out })
+    Ok(Out { code, stdout: take(&so, until), stderr: take(&se, until), timed_out })
 }
 
 fn base64(b: &[u8]) -> String {
@@ -149,14 +159,17 @@ fn base64(b: &[u8]) -> String {
     o
 }
 
-/// The `run` tool: a PowerShell command, passed encoded so no quoting can break it.
-pub fn run(command: &str, folder: Option<&str>, seconds: usize) -> Result<String, String> {
+/// The folder a `run` starts in, checked.
+fn run_dir(folder: Option<&str>) -> Result<Option<std::path::PathBuf>, String> {
     let dir = folder.map(crate::files::clean_path);
-    if let Some(d) = &dir {
-        if !d.is_dir() {
-            return Err(format!("{} isn't a folder", d.display()));
-        }
+    match &dir {
+        Some(d) if !d.is_dir() => Err(format!("{} isn't a folder", d.display())),
+        _ => Ok(dir),
     }
+}
+
+/// `command` as powershell.exe's -EncodedCommand, so no quoting can break it.
+fn ps_encoded(command: &str) -> String {
     // errors become plain lines in order with the output (PowerShell would send them to
     // stderr as CLIXML); a native program's stderr lines pass through unlabelled
     let script = format!(
@@ -166,27 +179,131 @@ pub fn run(command: &str, folder: Option<&str>, seconds: usize) -> Result<String
          | Out-String -Width 200 -Stream }} catch {{ 'ERROR: ' + $_.Exception.Message; exit 1 }}\nexit $LASTEXITCODE"
     );
     let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let enc = base64(&utf16);
-    let o = exec(
-        "powershell.exe",
-        &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-EncodedCommand", &enc],
-        dir.as_deref(),
-        Duration::from_secs(seconds as u64),
-    )?;
-    let mut text = String::from_utf8_lossy(&o.stdout).trim_end().to_string();
-    let err = clixml(&String::from_utf8_lossy(&o.stderr));
+    base64(&utf16)
+}
+
+const PS_ARGS: [&str; 7] = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-EncodedCommand"];
+
+/// What `run` answers: `head`, then the output (its middle cut when long) with the errors after it.
+fn run_text(head: &str, stdout: &[u8], stderr: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(stdout).trim_end().to_string();
+    let err = clixml(&String::from_utf8_lossy(stderr));
     let err = err.trim();
     if !err.is_empty() {
         text.push_str("\n[errors]\n");
         text.push_str(err);
     }
-    let head = if o.timed_out {
-        format!("stopped after {seconds} s (time limit)")
-    } else {
-        format!("exit code {}", o.code.map_or("?".into(), |c| c.to_string()))
-    };
     let body = head_tail(text.trim(), RUN_CAP_HEAD, RUN_CAP_TAIL);
-    Ok(if body.is_empty() { format!("{head}, no output") } else { format!("{head}\n{body}") })
+    if body.is_empty() { format!("{head}, no output") } else { format!("{head}\n{body}") }
+}
+
+fn end_head(code: Option<i32>, timed_out: bool, seconds: usize) -> String {
+    if timed_out { format!("stopped after {seconds} s (time limit)") } else { format!("exit code {}", code.map_or("?".into(), |c| c.to_string())) }
+}
+
+/// The `run` tool: a PowerShell command, waited for.
+pub fn run(command: &str, folder: Option<&str>, seconds: usize) -> Result<String, String> {
+    let dir = run_dir(folder)?;
+    let enc = ps_encoded(command);
+    let mut args = PS_ARGS.to_vec();
+    args.push(&enc);
+    let o = exec("powershell.exe", &args, dir.as_deref(), Duration::from_secs(seconds as u64))?;
+    Ok(run_text(&end_head(o.code, o.timed_out, seconds), &o.stdout, &o.stderr))
+}
+
+/// A `run` that outlives its tool call (the lead's client gives a call about a minute): the command keeps going on
+/// its own thread, and its output is handed out in parts.
+struct Job {
+    id: u64,
+    so: Sink,
+    se: Sink,
+    /// (exit code, timed out) once it ended
+    end: Arc<Mutex<Option<(Option<i32>, bool)>>>,
+    seconds: usize,
+    started: Instant,
+    /// bytes of stdout already handed out
+    sent: usize,
+}
+
+/// How long one `run` call waits on a background job before answering with the output so far.
+pub const JOB_WAIT: Duration = Duration::from_secs(50);
+const MAX_JOBS: usize = 8;
+
+fn jobs() -> &'static Mutex<Vec<Job>> {
+    static J: Mutex<Vec<Job>> = Mutex::new(Vec::new());
+    &J
+}
+
+/// `run` as a background job: starts the command, waits up to `wait` for it, and answers with its result or, when
+/// it is still going, the output so far and the job id to ask again with.
+pub fn run_job(command: &str, folder: Option<&str>, seconds: usize, wait: Duration) -> Result<String, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let dir = run_dir(folder)?;
+    if jobs().lock().map_err(|_| "jobs state poisoned")?.len() >= MAX_JOBS {
+        return Err(format!("{MAX_JOBS} background jobs are still running or unread: call run with job=<id> to collect one first"));
+    }
+    let enc = ps_encoded(command);
+    let mut args = PS_ARGS.to_vec();
+    args.push(&enc);
+    let (mut child, so, se) = launch("powershell.exe", &args, dir.as_deref())?;
+    let end = Arc::new(Mutex::new(None));
+    let end2 = end.clone();
+    let limit = Duration::from_secs(seconds as u64);
+    let watcher = thread::Builder::new().name("kit-job".into()).spawn(move || {
+        // an error while waiting still ends the job (no exit code), so it never stays "running" for ever
+        let r = wait_limit(&mut child, limit).unwrap_or_else(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+            (None, false)
+        });
+        if let Ok(mut g) = end2.lock() {
+            *g = Some(r);
+        }
+    });
+    if let Err(e) = watcher {
+        return Err(format!("couldn't start the job's thread: {e}")); // the closure (and the child in it) was dropped
+    }
+    let id = NEXT.fetch_add(1, Ordering::SeqCst);
+    jobs().lock().map_err(|_| "jobs state poisoned")?.push(Job { id, so, se, end, seconds, started: Instant::now(), sent: 0 });
+    job_more(id, wait)
+}
+
+/// More of job `id`: waits up to `wait` for it to end, then its new output with the exit code (the job is then
+/// forgotten), or the new output so far.
+pub fn job_more(id: u64, wait: Duration) -> Result<String, String> {
+    let until = Instant::now() + wait;
+    loop {
+        {
+            let mut g = jobs().lock().map_err(|_| "jobs state poisoned")?;
+            let Some(k) = g.iter().position(|j| j.id == id) else {
+                return Err(format!("there is no job {id} (a job is forgotten once its exit code was given)"));
+            };
+            let ended = *g[k].end.lock().map_err(|_| "jobs state poisoned")?;
+            if let Some((code, timed_out)) = ended {
+                let j = g.remove(k);
+                drop(g);
+                // the pipes may still hold the last lines for a moment
+                let grace = Instant::now() + Duration::from_secs(1);
+                let (out, err) = (take(&j.so, grace), take(&j.se, grace));
+                let head = format!("{}{}", end_head(code, timed_out, j.seconds), if j.sent > 0 { format!(" (job {id}, the rest of its output)") } else { String::new() });
+                return Ok(run_text(&head, &out[j.sent.min(out.len())..], &err));
+            }
+            if Instant::now() >= until {
+                let j = &mut g[k];
+                let new = {
+                    let buf = j.so.0.lock().map_err(|_| "jobs state poisoned")?;
+                    let from = j.sent.min(buf.len());
+                    // whole lines only, so no character is cut in half between two parts
+                    let to = buf[from..].iter().rposition(|&b| b == b'\n').map_or(buf.len(), |p| from + p + 1);
+                    j.sent = to;
+                    buf[from..to].to_vec()
+                };
+                let head = format!("job {id} is still running after {} s (limit {} s): call run with job={id} for the rest and the exit code. Output so far:", j.started.elapsed().as_secs(), j.seconds);
+                return Ok(run_text(&head, &new, b""));
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// PowerShell's CLIXML error stream (a parse error, say) as plain text; other text as is.
@@ -348,5 +465,75 @@ mod tests {
         assert_eq!(base64(b"Ma"), "TWE=");
         assert_eq!(base64(b"M"), "TQ==");
         assert_eq!(base64(b""), "");
+    }
+
+    #[test]
+    fn a_long_run_becomes_a_job_whose_output_comes_in_parts() {
+        // done within the wait: the plain result, and the job is forgotten
+        let r = run_job("'quick'", None, 60, Duration::from_secs(20)).unwrap();
+        assert!(r.starts_with("exit code 0") && r.contains("quick") && !r.contains("job "), "{r}");
+        // still going after the wait: the output so far and a job id; asking again gives the rest and the exit code
+        let r = run_job("'first'; Start-Sleep -Seconds 4; 'second'; exit 3", None, 60, Duration::from_millis(2500)).unwrap();
+        assert!(r.starts_with("job ") && r.contains("still running") && r.contains("first") && !r.contains("second"), "{r}");
+        let id: u64 = r[4..].split(' ').next().unwrap().parse().unwrap();
+        let r = job_more(id, Duration::from_secs(20)).unwrap();
+        assert!(r.starts_with("exit code 3") && r.contains("second") && !r.contains("first"), "{r}");
+        assert!(job_more(id, Duration::from_millis(10)).unwrap_err().contains("no job"));
+        // the time limit still stops it
+        let r = run_job("Start-Sleep -Seconds 30", None, 1, Duration::from_secs(20)).unwrap();
+        assert!(r.starts_with("stopped after 1 s (time limit)"), "{r}");
+        assert!(run_job("'x'", Some("C:\\no\\such\\folder"), 60, Duration::from_secs(1)).is_err());
+    }
+}
+
+/// Why `run` refuses a recursive search over a whole drive or the user folder (2026-12-19: helpers ran
+/// `Get-ChildItem C:\ -Recurse` and `where /r` across the disk hunting one file; it stalls for minutes and eats RAM next
+/// to a model that needs it).
+pub(crate) const BROAD_SCAN_REFUSED: &str = "Refused: a recursive search over a whole drive or the user folder is too slow and can exhaust RAM next to the model. Search inside the project folder (e.g. -Path .\\docs), or ask the lead for the exact path.";
+
+/// Whether a PowerShell/cmd command searches recursively from a drive root or the user folder itself (deeper,
+/// project paths are fine). A plain byte/token scan: recursion flag + a token that is `C:`, `C:\`, `~`, `$HOME`,
+/// `$env:USERPROFILE` or `C:\Users[\name]`.
+pub(crate) fn broad_recursive_scan(cmd: &str) -> bool {
+    let c = cmd.to_ascii_lowercase();
+    let recursive = c.contains("-recurse") || c.contains("where /r") || c.contains("where.exe /r") || c.split_whitespace().any(|w| w == "/s");
+    if !recursive {
+        return false;
+    }
+    c.split(|ch: char| ch.is_whitespace() || "\"'`,;()[]{}=@|".contains(ch)).any(|t| {
+        let t = t.trim_end_matches(['\\', '/']);
+        let b = t.as_bytes();
+        let drive = b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+        let users = b.len() > 3 && b[0].is_ascii_alphabetic() && t[1..].starts_with(":\\users") && t[3..].split('\\').filter(|s| !s.is_empty()).count() <= 2;
+        drive || users || matches!(t, "~" | "$home" | "$env:userprofile" | "${env:userprofile}" | "%userprofile%")
+    })
+}
+
+#[cfg(test)]
+mod broad_scan_tests {
+    use super::broad_recursive_scan as b;
+
+    #[test]
+    fn drive_and_profile_wide_recursion_is_refused_project_paths_are_not() {
+        for bad in [
+            r#"Get-ChildItem -Path C:\ -Recurse -Filter integration-spec.md"#,
+            r#"Get-ChildItem -Path C:\Users\Huntress,C:\tmp,C:\Games -Recurse -Include x.ts"#,
+            r#"Get-ChildItem C:\Users\Huntress -Recurse -Directory -Filter 'sunsprite'"#,
+            r#"cmd /c "where /r C:\ integration-spec.md""#,
+            r#"dir C: /s /b"#,
+            r#"gci $env:USERPROFILE -Recurse"#,
+            r#"Get-ChildItem ~ -Recurse"#,
+        ] {
+            assert!(b(bad), "{bad}");
+        }
+        for ok in [
+            r#"Get-ChildItem -Path sunsprite\src -Recurse -Filter *.ts"#,
+            r#"Get-ChildItem C:\Users\Huntress\.lmstudio\apps\bionic\projects\x\sunsprite -Recurse"#,
+            r#"Get-ChildItem -Path C:\ -Directory -Depth 0"#,
+            r#"npm test"#,
+            r#"dir C:\Users\Huntress\Documents"#,
+        ] {
+            assert!(!b(ok), "{ok}");
+        }
     }
 }

@@ -33,11 +33,18 @@ window.__kitChatOnly = {
     'Nanbeige4.3',
     'Spark X2.6',
     'GPT4chan 24B',
+    'NemoChonk Nano',
+    'Muse Glimmer 1.5',
+    'Dflash Muse',
     // the llama.cpp Qwen 4 entry, replaced by the Basalt one ("Qwen 4 Optimal-B"): exact name only
     '=Qwen 4 Optimal',
+    // model files deleted 2026-12-19 (settings kept in atlas\saved-model-settings\)
+    '=Gpt4chan Meme',
   ],
   chat: [
     'Qwen 4 Optimal',
+    'Muse Glimmer',
+    'NemoChonk',
     'Nanbeige',
     'GPT4chan',
     'Qwen4 35B',
@@ -49,8 +56,8 @@ window.__kitChatOnly = {
   order: [
     'Mistral 5 Nano Optimal',
     'Qwen 4 Optimal-B',
+    'Muse Glimmer Optimal',
     'Spark Optimal',
     'Nanbeige Optimal',
-    'Gpt4chan Meme',
   ],
 };

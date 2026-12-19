@@ -291,6 +291,8 @@ fn parse_gate(body: &str) -> Option<Gate> {
 pub struct Gen {
     pub tok_s: f32,
     pub written: u64,
+    /// requests decoding or reading their prompt now (`basalt_requests_running`): helpers plus the lead's chat
+    pub running: u32,
 }
 
 /// `Gen` from GET /metrics in Prometheus text (`?format=prometheus`): a few KB of counters, scanned line by line with
@@ -306,7 +308,7 @@ pub fn generation(port: u16) -> Option<Gen> {
 /// Sums `basalt_decode_tokens_per_second` and `basalt_generation_tokens_total` over the models listed (one line each).
 fn parse_gen(body: &str) -> Option<Gen> {
     let val = |l: &str| l.rsplit(' ').next().and_then(|x| x.parse::<f64>().ok()).filter(|x| x.is_finite() && *x >= 0.0);
-    let (mut tok_s, mut written, mut seen) = (0.0f64, 0.0f64, false);
+    let (mut tok_s, mut written, mut seen, mut running) = (0.0f64, 0.0f64, false, 0.0f64);
     for l in body.lines() {
         if l.starts_with("basalt_generation_tokens_total") {
             if let Some(x) = val(l) {
@@ -315,9 +317,11 @@ fn parse_gen(body: &str) -> Option<Gen> {
             }
         } else if l.starts_with("basalt_decode_tokens_per_second") {
             tok_s += val(l).unwrap_or(0.0);
+        } else if l.starts_with("basalt_requests_running{") || l.starts_with("basalt_requests_running ") {
+            running += val(l).unwrap_or(0.0); // not basalt_requests_running_peak
         }
     }
-    seen.then_some(Gen { tok_s: tok_s as f32, written: written as u64 })
+    seen.then_some(Gen { tok_s: tok_s as f32, written: written as u64, running: running as u32 })
 }
 
 /// `...\Qwen4-35B-A3B-abliterated-NVFP4.basalt` -> `Qwen4 35B-A3B abliterated`: the file's name without its

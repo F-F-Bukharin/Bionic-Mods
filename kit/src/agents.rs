@@ -18,6 +18,9 @@ pub const MAX_AGENTS: usize = 4;
 /// Most helpers at once whatever the model has (its slots, less the lead's, are clamped to this): 20 slots = the
 /// lead + 19 helpers (Basalt peaks at 20 on the RTX 5080: 1,112 tok/s short, 1,163 long). Sizes the kill flags, the kill files and the log parsers' slot tables, and the panel's cards.
 pub const MAX_HELPERS: usize = 19;
+/// Most tasks one run holds, counting the queued and the finished: a run takes more tasks than helpers fit at once
+/// and starts each queued one when a helper ends. Sizes the kill flags, the kill files and the answer boxes.
+pub const MAX_RUN_TASKS: usize = 48;
 /// The KV pool the slots share (llm.load.contextLength) when the loaded model's isn't known, and
 /// with KIT_AGENTS_FIXED=1: the 4-slot model's 131,072 tokens.
 const POOL_CAP: u64 = 131_072;
@@ -27,6 +30,37 @@ const LEAD_RESERVE: u64 = 40_960;
 const MAX_CAP: u64 = 65_536;
 /// The same on Basalt, where every slot can reach the whole context (262,144): helpers rarely need more than half.
 const BASALT_MAX_CAP: u64 = 131_072;
+/// On Basalt the helpers together aim to stay within 400k tokens: with 19 helpers about 21k each (first 1M, cut to
+/// 400k after the 2026-12-19 test: past ~500k filled, Basalt queues most of 20 agents and combined speed falls ~8x). Past that a helper finishes its step and compacts; past halfway into the net it wraps up. The pool above
+/// the target (the lead's 256k plus the rest of the ~1.48M ceiling) is a soft net up to each helper's hard cap.
+const BASALT_HELPER_POOL: u64 = 400_000;
+/// The pool-wide brake (user's choice, 2026-12-19): once Basalt's running requests hold this share of the pool's
+/// ceiling (92% = ~1.36M of 1.48M), every helper compacts before its next round, whatever its own count, so helpers
+/// at their soft caps plus a full lead never overrun the pool. Checked at most every PRESSURE_PROBE, fired at most
+/// every PRESSURE_COOLDOWN.
+const POOL_PRESSURE_PCT: u64 = 92;
+/// ...and never later than this many tokens held: past ~500k Basalt (VRAM full, KV spilling to RAM) starts queuing.
+const POOL_BRAKE_TOKENS: u64 = 450_000;
+const PRESSURE_PROBE: Duration = Duration::from_secs(3);
+const PRESSURE_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// A helper retries a round this many times when the model server crashed, restarted or refused it for low RAM
+/// (2026-12-19: one Basalt crash failed every running helper at once), waiting ENGINE_RETRY_WAIT before each.
+const ENGINE_RETRIES: usize = 2;
+const ENGINE_RETRY_WAIT: Duration = Duration::from_secs(20);
+
+/// Whether a round's error is the model server going away or refusing for memory (worth a retry), not a plain timeout
+/// or a bad request.
+fn is_engine_hiccup(e: &str) -> bool {
+    let l = e.to_ascii_lowercase();
+    !l.contains("within")
+        && ["didn't answer", "engine crashed", "http 502", "http 503", "forcibly closed", "actively refused", "connection refused", "ram low", "ram critical"].iter().any(|k| l.contains(k))
+}
+
+/// Whether Basalt's pool is past the brake: `used` tokens held of a `ceiling` (0 = unknown: never).
+fn pool_pressed(used: u64, ceiling: u64) -> bool {
+    ceiling > 0 && used >= (ceiling / 100 * POOL_PRESSURE_PCT).min(POOL_BRAKE_TOKENS)
+}
 const MAX_ROUNDS: usize = 30;
 const RESULT_CAP: usize = 12_000; // characters of one tool result an agent sees
 const REPLY_TIMEOUT: Duration = Duration::from_secs(900);
@@ -94,14 +128,14 @@ impl Limits {
         self.kv.is_none_or(|k| k.lead)
     }
 
-    /// Whether `n` tasks may start: Ok, or what the model-visible error says.
+    /// Whether `n` tasks may be given: Ok, or what the model-visible error says. More than `max` is fine (they
+    /// queue); a run holds at most MAX_RUN_TASKS.
     fn check(&self, n: usize) -> Result<(), String> {
         if self.max == 0 {
             return Err(ONE_SLOT.into());
         }
-        if n == 0 || n > self.max {
-            let why = if self.slots > 0 { format!(": the loaded model has {} slots{}", self.slots, if self.lead_keeps_slot() { " and you use one" } else { "" }) } else { String::new() };
-            return Err(format!("give 1 to {} tasks{why}", self.max));
+        if n == 0 || n > MAX_RUN_TASKS {
+            return Err(format!("give 1 to {MAX_RUN_TASKS} tasks ({} run at once, the rest queue)", self.max));
         }
         Ok(())
     }
@@ -281,19 +315,42 @@ const MIN_HELPER_CAP: u64 = 6_144;
 /// Pool-aware helper context limits using Lead's actual live context tokens (`lead_tokens`, read
 /// from llama-server's log). Prevents launching 4x22k helpers when Lead is already at 80-95k.
 fn cap_for_live(n: usize, lead_tokens: u64, pool: u64) -> Result<(u64, u64, u64), String> {
+    cap_beside(n, lead_tokens, pool, 0)
+}
+
+/// `cap_for_live` for `n` helpers that start while others already run: `held` is what those others may fill (the
+/// sum of their caps), which is no longer free.
+fn cap_beside(n: usize, lead_tokens: u64, pool: u64, held: u64) -> Result<(u64, u64, u64), String> {
     let reserve = LEAD_RESERVE.max(lead_tokens.saturating_add(8_192));
-    let avail = pool.saturating_sub(reserve);
+    let avail = pool.saturating_sub(reserve).saturating_sub(held);
     let share = avail / n.max(1) as u64;
     let cap = (share.min(MAX_CAP) / 1024) * 1024;
     if cap < MIN_HELPER_CAP {
         return Err(format!(
-            "Shared {}k KV pool is too full for {n} helper(s) (Lead is using ~{}k, leaving only ~{}k free). Compact Lead or open a fresh chat tab, or spawn fewer helpers.",
+            "Shared {}k KV pool is too full for {n} helper(s) (Lead is using ~{}k{}, leaving only ~{}k free). Compact Lead or open a fresh chat tab, or spawn fewer helpers.",
             pool / 1000,
             lead_tokens / 1024,
+            if held > 0 { format!(" and the running helpers hold {}k", held / 1024) } else { String::new() },
             avail / 1024
         ));
     }
     Ok((cap, cap * 4 / 5, cap * 7 / 8))
+}
+
+/// The context limits of the `width` helpers that start now, beside `running` others whose caps add up to `held`:
+/// sized for how many work at once, never for how many wait in the queue. On Basalt from its pool as it is now
+/// (`kv_now`, else as it was when the run began); on llama.cpp from what the lead and the running helpers leave.
+fn next_cap(lim: &Limits, kv_now: Option<crate::basalt::Kv>, lead_tokens: u64, running: usize, held: u64, width: usize) -> Result<(u64, u64, u64), String> {
+    match lim.kv {
+        Some(kv) => Limits { kv: Some(kv_now.unwrap_or(kv)), ..*lim }.cap(running + width, 0),
+        None => cap_beside(width, lead_tokens, lim.pool, held),
+    }
+}
+
+/// Which queued tasks start now: the first ones in line, as many as the `max` helper slots have free.
+fn to_start(states: &[St], max: usize) -> Vec<usize> {
+    let busy = states.iter().filter(|s| matches!(s, St::Running | St::Asking)).count();
+    states.iter().enumerate().filter(|(_, s)| **s == St::Queued).map(|(k, _)| k).take(max.saturating_sub(busy)).collect()
 }
 
 /// One helper's context limits on Basalt when `n` run at once, as (cap, trim_at, final_at) like `cap_for`. Basalt's
@@ -306,9 +363,18 @@ fn cap_for_basalt(n: usize, kv: &crate::basalt::Kv) -> (u64, u64, u64) {
     let (pool, held) = if kv.ceiling > 0 { (kv.ceiling, kv.used) } else { (kv.pool(), 0) };
     let ctx = if kv.ctx > 0 { kv.ctx } else { BASALT_MAX_CAP };
     let reserve = if kv.lead { LEAD_RESERVE } else { 0 };
-    let share = pool.saturating_sub(held).saturating_sub(reserve) / n.max(1) as u64;
+    let free = pool.saturating_sub(held).saturating_sub(reserve);
+    let share = free / n.max(1) as u64;
     let cap = (share.min(ctx).min(BASALT_MAX_CAP) / 1024) * 1024;
-    (cap, cap * 4 / 5, cap * 7 / 8)
+    // Past the helper's share of the 1M target it compacts at its next step (finish the step, then compact); if it is
+    // still past halfway into the soft net after that, it wraps up; the cap is the hard limit. When the target is at
+    // or near the cap (few helpers), the usual 80% / 87.5% thresholds apply.
+    let target = free.min(BASALT_HELPER_POOL) / n.max(1) as u64;
+    if target + 2_048 <= cap {
+        (cap, target, target + (cap - target) / 2)
+    } else {
+        (cap, cap * 4 / 5, cap * 7 / 8)
+    }
 }
 
 /// The model-visible limit text of the `agents` tool, as (head, context, tasks): "Start up to N
@@ -320,7 +386,7 @@ fn tool_text(lim: Limits) -> (String, String, String) {
         return (
             format!("Start up to {} helper agents ({} is fastest: the model has {} slots and you use one)", lim.max, lim.max - 1, lim.max),
             format!("({}k alone, less when several share the model: {} get {}k each)", c(1), lim.max, c(lim.max)),
-            format!("1-{} self-contained tasks", lim.max),
+            format!("self-contained tasks: {} run at once, more wait in a queue", lim.max),
         );
     }
     let alone = lim.cap_idle(1).0 / 1024;
@@ -335,12 +401,19 @@ fn tool_text(lim: Limits) -> (String, String, String) {
         1 => (
             format!("Start 1 helper agent (the model has {slots})"),
             format!("({alone}k)"),
-            "1 self-contained task".to_string(),
+            "self-contained tasks: one runs at a time, more wait in a queue".to_string(),
         ),
         n => (
             format!("Start up to {n} helper agents (the model has {slots})"),
-            format!("({alone}k alone, less when several share the model: {n} get {}k each)", lim.cap_idle(n).0 / 1024),
-            format!("1-{n} self-contained tasks"),
+            match lim.kv {
+                // Basalt: the cap is each helper's hard limit; it compacts earlier, past its share of the helper budget
+                Some(_) => {
+                    let c = lim.cap_idle(n);
+                    format!("(capped at {alone}k; on Basalt a helper compacts its older rounds once past its share of the {}k helper budget: {n} get up to {}k each, compacting past ~{}k)", BASALT_HELPER_POOL / 1000, c.0 / 1024, c.1 / 1000)
+                }
+                None => format!("({alone}k alone, less when several share the model: {n} get {}k each)", lim.cap_idle(n).0 / 1024),
+            },
+            format!("self-contained tasks: {n} run at once, more wait in a queue (when the user asks for all or the most helpers, give exactly {n} here in this one call, never fewer in batches)"),
         ),
     }
 }
@@ -351,7 +424,47 @@ pub fn fill_tool_text(tools: &str) -> String {
     if !tools.contains("__AGENTS_") {
         return tools.to_string();
     }
-    fill_text(tools, limits(None))
+    fill_text(tools, tool_limits())
+}
+
+/// The limits the tool text promises. Bionic reads it once, when it starts, often while Basalt is still asleep
+/// (no /props yet), which used to fall back to today's fixed 4. The gate knows its configured slots and context
+/// even then, so ask it before falling back (2026-12-19: the lead started 4 of 9 helpers because of that).
+fn tool_limits() -> Limits {
+    let lim = limits(None);
+    if lim.slots > 0 || agents_fixed() {
+        return lim;
+    }
+    let Some(sw) = crate::basalt::switch() else { return lim };
+    match crate::basalt::gate_status(sw.port).filter(|g| g.slots > 0) {
+        // the pool Basalt reported the last time it ran with these slots (0 = never): the text then promises the
+        // real per-helper context, not the one-context guess
+        Some(g) => Limits::basalt(g.slots, crate::basalt::Kv { ctx: g.ctx, ceiling: last_ceiling(g.slots), used: 0, lead: sw.lead }),
+        None => lim,
+    }
+}
+
+fn ceiling_path() -> PathBuf {
+    data_dir().join("agents").join("kv-ceiling.txt")
+}
+
+/// Remembers Basalt's elastic KV pool for its slot count ("<slots> <ceiling>"), for the tool text of a later start
+/// while Basalt is still asleep. Written only when it changed.
+fn note_ceiling(slots: u64, ceiling: u64) {
+    if slots == 0 || ceiling == 0 || last_ceiling(slots) == ceiling {
+        return;
+    }
+    let _ = std::fs::create_dir_all(data_dir().join("agents"));
+    let _ = std::fs::write(ceiling_path(), format!("{slots} {ceiling}"));
+}
+
+fn last_ceiling(slots: u64) -> u64 {
+    std::fs::read_to_string(ceiling_path()).ok().and_then(|t| parse_ceiling(&t, slots)).unwrap_or(0)
+}
+
+fn parse_ceiling(text: &str, slots: u64) -> Option<u64> {
+    let (s, c) = text.trim().split_once(' ')?;
+    (s.parse::<u64>().ok()? == slots).then(|| c.parse().ok()).flatten()
 }
 
 fn fill_text(tools: &str, lim: Limits) -> String {
@@ -361,9 +474,9 @@ fn fill_text(tools: &str, lim: Limits) -> String {
 
 /// Per-slot kill flags (in-process) paired with kill-<run>-<idx>.sig files on disk so both
 /// Lead's `agents_kill` MCP tool and Bionic's per-card ✕ button can abort a single agent mid-stream.
-fn kill_flags() -> &'static [std::sync::atomic::AtomicBool; MAX_HELPERS] {
+fn kill_flags() -> &'static [std::sync::atomic::AtomicBool; MAX_RUN_TASKS] {
     use std::sync::atomic::AtomicBool;
-    static KF: std::sync::OnceLock<[AtomicBool; MAX_HELPERS]> = std::sync::OnceLock::new();
+    static KF: std::sync::OnceLock<[AtomicBool; MAX_RUN_TASKS]> = std::sync::OnceLock::new();
     KF.get_or_init(|| std::array::from_fn(|_| AtomicBool::new(false)))
 }
 
@@ -371,9 +484,9 @@ pub fn kill_signal_path(run_id: &str, idx: usize) -> PathBuf {
     data_dir().join("agents").join(format!("kill-{run_id}-{idx}.sig"))
 }
 
-/// Writes a per-agent kill signal file for `run_id` and slot `idx` (0..MAX_HELPERS).
+/// Writes a per-agent kill signal file for `run_id` and slot `idx` (0..MAX_RUN_TASKS).
 pub fn write_kill_signal(run_id: &str, idx: usize) -> Result<(), String> {
-    if !is_run_name(run_id) || idx >= MAX_HELPERS {
+    if !is_run_name(run_id) || idx >= MAX_RUN_TASKS {
         return Err("invalid run id or agent slot".into());
     }
     let dir = data_dir().join("agents");
@@ -382,7 +495,7 @@ pub fn write_kill_signal(run_id: &str, idx: usize) -> Result<(), String> {
 }
 
 fn is_killed(run_id: &str, idx: usize) -> bool {
-    if idx < MAX_HELPERS && kill_flags()[idx].load(std::sync::atomic::Ordering::SeqCst) {
+    if idx < MAX_RUN_TASKS && kill_flags()[idx].load(std::sync::atomic::Ordering::SeqCst) {
         return true;
     }
     !run_id.is_empty() && kill_signal_path(run_id, idx).exists()
@@ -393,7 +506,7 @@ fn clear_kill_signals(run_id: &str) {
         f.store(false, std::sync::atomic::Ordering::SeqCst);
     }
     if !run_id.is_empty() {
-        for i in 0..MAX_HELPERS {
+        for i in 0..MAX_RUN_TASKS {
             let _ = std::fs::remove_file(kill_signal_path(run_id, i));
         }
     }
@@ -423,21 +536,7 @@ pub fn kill_agent(target: &str) -> Result<String, String> {
         Some(Json::Arr(arr)) => arr.iter().map(|a| a.get("name").and_then(Json::str).unwrap_or("?").to_string()).collect(),
         _ => Vec::new(),
     };
-    let mut picks: Vec<usize> = Vec::new();
-    if target.eq_ignore_ascii_case("all") {
-        picks.extend(0..names.len().min(MAX_HELPERS));
-    } else if let Ok(n) = target.parse::<usize>() {
-        if (1..=names.len().min(MAX_HELPERS)).contains(&n) {
-            picks.push(n - 1);
-        }
-    } else {
-        let low = target.to_ascii_lowercase();
-        for (i, nm) in names.iter().enumerate().take(MAX_HELPERS) {
-            if nm.to_ascii_lowercase() == low || nm.to_ascii_lowercase().contains(&low) {
-                picks.push(i);
-            }
-        }
-    }
+    let picks = pick(target, &names);
     if picks.is_empty() {
         return Err(format!("no running agent matches \"{target}\" (active: {})", names.join(", ")));
     }
@@ -449,7 +548,244 @@ pub fn kill_agent(target: &str) -> Result<String, String> {
         }
         hit.push(format!("#{} ({})", idx + 1, names.get(idx).map(String::as_str).unwrap_or("?")));
     }
-    Ok(format!("Signaled kill for {}. It will abort promptly and mark itself Killed.", hit.join(", ")))
+    // one waiting for an answer, and the run's queue, notice at once
+    mail().1.notify_all();
+    if let Ok(g) = slot().0.lock() {
+        if let Some(w) = &g.wake {
+            let _ = w.send(Ev::Wake);
+        }
+    }
+    Ok(format!("Signaled kill for {}. A working helper stops at its next token (a queued one is dropped) and is marked Killed; agents_continue can resume it.", hit.join(", ")))
+}
+
+/// The agents `target` names among `names` (in run order): "all", a 1-based number, or a name (any case; a part of
+/// one matches too). At most MAX_RUN_TASKS.
+fn pick(target: &str, names: &[String]) -> Vec<usize> {
+    let target = target.trim();
+    let n = names.len().min(MAX_RUN_TASKS);
+    if target.eq_ignore_ascii_case("all") {
+        return (0..n).collect();
+    }
+    if let Ok(k) = target.trim_start_matches('#').parse::<usize>() {
+        return if (1..=n).contains(&k) { vec![k - 1] } else { Vec::new() };
+    }
+    let low = target.to_ascii_lowercase();
+    let exact: Vec<usize> = (0..n).filter(|&k| names[k].to_ascii_lowercase() == low).collect();
+    if !exact.is_empty() || low.is_empty() {
+        return exact;
+    }
+    (0..n).filter(|&k| names[k].to_ascii_lowercase().contains(&low)).collect()
+}
+
+/// One helper's question box: `waiting` while it waits for the lead, `answer` once agents_answer filled it.
+#[derive(Default)]
+struct Mail {
+    waiting: bool,
+    answer: Option<String>,
+}
+
+fn mail() -> &'static (std::sync::Mutex<[Mail; MAX_RUN_TASKS]>, std::sync::Condvar) {
+    static M: std::sync::OnceLock<(std::sync::Mutex<[Mail; MAX_RUN_TASKS]>, std::sync::Condvar)> = std::sync::OnceLock::new();
+    M.get_or_init(|| (std::sync::Mutex::new(std::array::from_fn(|_| Mail::default())), std::sync::Condvar::new()))
+}
+
+/// Helper `i` waits for the lead's answer to its question: until it comes, `deadline` passes, or the helper is
+/// killed (None for those two). Sleeps on the condvar; wakes once a second to look at the clock and the kill file.
+fn await_answer(run_id: &str, i: usize, deadline: Instant) -> Option<String> {
+    let (m, cv) = mail();
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    g[i] = Mail { waiting: true, answer: None };
+    loop {
+        if let Some(a) = g[i].answer.take() {
+            g[i].waiting = false;
+            return Some(a);
+        }
+        let now = Instant::now();
+        if now >= deadline || is_killed(run_id, i) {
+            g[i].waiting = false;
+            return None;
+        }
+        g = cv.wait_timeout(g, (deadline - now).min(Duration::from_secs(1))).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
+/// Which waiting helpers an answer goes to: the one `target` names, or the only one waiting when it names none.
+fn answer_to(target: &str, names: &[String], asking: &[usize]) -> Result<Vec<usize>, String> {
+    if asking.is_empty() {
+        return Err("no helper is waiting for an answer right now. One that ended with a question can be resumed with agents_continue (agent, text = your answer).".into());
+    }
+    let picks: Vec<usize> = if target.trim().is_empty() {
+        if asking.len() == 1 { asking.to_vec() } else { Vec::new() }
+    } else {
+        pick(target, names).into_iter().filter(|k| asking.contains(k)).collect()
+    };
+    if picks.is_empty() {
+        let who: Vec<String> = asking.iter().map(|&k| format!("{} ({})", k + 1, names.get(k).map_or("?", String::as_str))).collect();
+        return Err(format!("say which helper the answer is for (agent = its number or name). Waiting for an answer: {}", who.join(", ")));
+    }
+    Ok(picks)
+}
+
+/// Lead MCP tool `agents_answer`: hands `text` to the helper that asked; it carries on with it.
+pub fn answer(target: &str, text: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("give the answer as text".into());
+    }
+    let names: Vec<String> = slot().0.lock().map_err(|_| "agents state poisoned")?.roster.iter().map(|r| r.name.clone()).collect();
+    let (m, cv) = mail();
+    let mut g = m.lock().map_err(|_| "agents state poisoned")?;
+    let asking: Vec<usize> = (0..names.len().min(MAX_RUN_TASKS)).filter(|&k| g[k].waiting && g[k].answer.is_none()).collect();
+    let picks = answer_to(target, &names, &asking)?;
+    for &k in &picks {
+        g[k].answer = Some(text.to_string());
+    }
+    drop(g);
+    cv.notify_all();
+    let who: Vec<String> = picks.iter().map(|&k| format!("{} ({})", k + 1, names[k])).collect();
+    Ok(format!("Answer given to agent {}; it carries on. Keep working on your own part.", who.join(", ")))
+}
+
+/// The tasks of a tasks_file, with the run-level settings of its front lines (None / empty = not given).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Brief {
+    pub tasks: Vec<String>,
+    pub names: Vec<String>,
+    pub root: Option<String>,
+    pub minutes: Option<u64>,
+    pub effort: Option<String>,
+    pub uses: Vec<String>,
+    pub edit: bool,
+}
+
+/// A tasks file: markdown the lead writes with its `write` tool, so a long brief never has to be a JSON string.
+/// Each task is a section that starts with a line `## Name` (the helper's name) and runs to the next such line;
+/// lines before the first section set the run: `root: C:/proj`, `minutes: 20`, `effort: high`, `use: godot, x`,
+/// `edit: true` (anything else there, a title or a note, is skipped). A `## ` inside a ``` code block is text.
+pub fn parse_tasks_file(text: &str) -> Result<Brief, String> {
+    let mut b = Brief::default();
+    let mut body = String::new();
+    let mut in_code = false;
+    let close = |b: &mut Brief, body: &mut String| -> Result<(), String> {
+        if let Some(name) = b.names.last() {
+            if body.trim().is_empty() {
+                return Err(format!("the section \"## {name}\" of the tasks file is empty: write that helper's brief under it, or remove the line"));
+            }
+            b.tasks.push(body.trim().to_string());
+        }
+        body.clear();
+        Ok(())
+    };
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+        }
+        if !in_code && line.starts_with("## ") {
+            close(&mut b, &mut body)?;
+            b.names.push(line[3..].trim().trim_matches(['#', '*', '`', ' ']).to_string());
+        } else if !b.names.is_empty() {
+            body.push_str(line);
+            body.push('\n');
+        } else if let Some((k, v)) = line.split_once(':') {
+            let v = v.trim().trim_matches(['"', '\'', '`']).trim();
+            match k.trim().trim_start_matches(['-', '*', ' ']).to_ascii_lowercase().as_str() {
+                _ if v.is_empty() => {}
+                "root" => b.root = Some(v.to_string()),
+                "minutes" => b.minutes = Some(v.parse().map_err(|_| format!("minutes: {v} in the tasks file isn't a number"))?),
+                "effort" => b.effort = Some(v.to_string()),
+                "use" => b.uses = v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+                "edit" => b.edit = matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "1"),
+                _ => {}
+            }
+        }
+    }
+    close(&mut b, &mut body)?;
+    if b.tasks.is_empty() {
+        return Err("the tasks file has no tasks: start each one with a line \"## Name\" and write its brief under it".into());
+    }
+    Ok(b)
+}
+
+/// `tasks` given as one string: the tasks are its parts between lines that are exactly `---` (one task without any).
+pub fn split_tasks(text: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    for line in text.lines() {
+        if line.trim() == "---" {
+            out.push(String::new());
+        } else if let Some(cur) = out.last_mut() {
+            cur.push_str(line);
+            cur.push('\n');
+        }
+    }
+    out.into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()
+}
+
+/// `p` as a folder when it is an absolute path (a drive or a share) of one that exists.
+fn abs_dir(p: &str) -> Option<PathBuf> {
+    let c = crate::files::clean_path(p);
+    (c.is_absolute() && c.is_dir()).then_some(c)
+}
+
+/// The project folder a task names on a line of its own: "PROJECT ROOT: C:/Users/me/proj" (any case; the colon is
+/// optional). The whole rest of the line when that is a folder (names with spaces), else its first word.
+fn root_from_task(task: &str) -> Option<PathBuf> {
+    task.lines().find_map(|l| {
+        let l = l.trim().trim_start_matches(['#', '*', '-', '>', ' ']);
+        if !l.get(..12)?.eq_ignore_ascii_case("PROJECT ROOT") {
+            return None;
+        }
+        let rest = l[12..].trim_start_matches(|c: char| c == ':' || c == '=' || c == '*' || c.is_whitespace());
+        let rest = rest.strip_prefix("is ").unwrap_or(rest).trim();
+        abs_dir(rest.trim_end_matches(['.', ',', ';', '*'])).or_else(|| abs_dir(rest.split_whitespace().next()?.trim_end_matches(['.', ',', ';', '*'])))
+    })
+}
+
+/// What a helper with a project folder is told about it (added to its system message); "" without one.
+fn root_note(root: Option<&Path>) -> String {
+    match root {
+        Some(r) => format!("\nYour project folder is {}. Relative paths you give read, find and write resolve there, and run starts there.", r.display()),
+        None => String::new(),
+    }
+}
+
+/// A file:// link as a Windows path: "file:///C:/My%20Proj" is "C:/My Proj". None for anything else.
+fn file_uri_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let b = rest.strip_prefix('/').unwrap_or(rest).as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+        match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push(h << 4 | l);
+                i += 3;
+            }
+            (c, _, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn default_root_cell() -> &'static std::sync::Mutex<Option<PathBuf>> {
+    static R: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    &R
+}
+
+/// The client's workspace folder (its first MCP root, a file:// link), the helpers' project folder when `agents`
+/// names none. Ignored unless it is a folder that exists and isn't the folder kit itself was started in (Bionic's
+/// install folder, the very place helpers must not work in).
+pub fn set_default_root(uri: Option<&str>) {
+    let dir = uri.and_then(file_uri_path).and_then(|p| abs_dir(&p)).filter(|d| std::env::current_dir().map_or(true, |cwd| cwd != *d));
+    *default_root_cell().lock().unwrap_or_else(|e| e.into_inner()) = dir;
+}
+
+pub fn default_root() -> Option<PathBuf> {
+    default_root_cell().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Signal generation bumped by Lead's `agents_compact` MCP tool to force all active helpers to
@@ -563,6 +899,9 @@ Use the tools to get real facts; don't guess. Work efficiently: search before re
 You have about __CAP__k tokens of context in total. Call compact(summary) after reading large files or finishing a subtask to collapse earlier rounds and keep your micro-context fast and small.\n\
 When done, reply without calling tools. Give your report (under 300 words): the answer, the evidence (file paths with line numbers, URLs, command output), and anything you could not settle.";
 
+/// The status of a helper that ran into its minutes limit (it is asked for a report first, and can be continued).
+const TIMED_OUT: &str = "timed out";
+
 const WRAP_UP: &str = "Stop using tools now. Write your final report: the answer, the evidence (file paths with line numbers, URLs, command output), and anything you could not settle.";
 
 /// What a round that stopped at its max_tokens (finish_reason "length") leads to. Only with the
@@ -671,6 +1010,8 @@ pub struct Outcome {
     pub tokens: u64,
     pub secs: u64,
     pub git: Option<GitInfo>,
+    /// the conversation up to the last point it can be sent again from, kept for agents_continue
+    history: Vec<Msg>,
 }
 
 enum Ev {
@@ -684,9 +1025,16 @@ enum Ev {
     Rate(usize, f32),
     /// a model reply arrived: rounds so far and context used
     Round(usize, usize, u64),
+    /// the agent asked the lead a question and waits for agents_answer
+    Ask(usize, String),
+    /// the lead answered: the agent works again
+    Answered(usize),
     Done(usize, Outcome),
+    /// the lead added tasks or continues: nothing to show, the run looks at its queue
+    Wake,
 }
 
+#[derive(Clone)]
 enum Msg {
     Raw(String),
     Tool { id: String, content: String },
@@ -1145,7 +1493,7 @@ fn tool_defs(edit: bool) -> String {
         .collect();
     let mut parts = parts;
     // an agent can hand a question back to the coordinator
-    parts.push(r#"{"type":"function","function":{"name":"ask_lead","description":"Stop and ask the lead agent a question only it can answer (a choice, missing info). It starts you again with the answer.","parameters":{"type":"object","properties":{"question":{"type":"string"}},"required":["question"]}}}"#.to_string());
+    parts.push(r#"{"type":"function","function":{"name":"ask_lead","description":"Ask the lead agent a question only it can answer (a choice, missing info). You wait; its answer comes back as this call's result and you carry on.","parameters":{"type":"object","properties":{"question":{"type":"string"}},"required":["question"]}}}"#.to_string());
     // an agent can compact its own micro-context anytime to stay fast and avoid context caps
     parts.push(r#"{"type":"function","function":{"name":"compact","description":"Free your micro-context right now by collapsing all earlier rounds into your own concise summary (verified facts, file paths/lines, edits done, exact next step). Call after reading large files or finishing a subtask.","parameters":{"type":"object","properties":{"summary":{"type":"string","description":"Concise handoff to yourself: verified facts, paths/lines, edits made, and exact next step."}},"required":["summary"]}}}"#.to_string());
     format!("[{}]", parts.join(","))
@@ -1249,12 +1597,32 @@ fn tools_part(wrap: bool, keep: bool, tools: &str) -> String {
     }
 }
 
+/// What a continued helper is told first: why it stopped, its new time, and what the lead adds.
+fn resume_note(status: &str, minutes: u64, text: &str) -> String {
+    let lead = if text.trim().is_empty() { String::new() } else { format!(" The lead says: {}", text.trim()) };
+    if status == "done" {
+        return format!("You reported above. The lead has a follow-up ({minutes} minutes).{lead}");
+    }
+    format!("You were stopped before you finished ({status}) and are resumed now with {minutes} more minutes. Carry on with your task from where you left off; don't repeat work that is already done.{lead}")
+}
+
 #[allow(clippy::too_many_arguments)]
-fn agent(i: usize, run_id: String, task: String, edit: bool, effort: &'static str, extra: Extras, port: u16, model: String, deadline: Instant, cap: (u64, u64, u64), log_path: PathBuf, tx: mpsc::Sender<Ev>) {
+fn agent(i: usize, run_id: String, job: Job, extra: Extras, port: u16, model: String, mut deadline: Instant, cap: (u64, u64, u64), log_path: PathBuf, resume: Option<(Vec<Msg>, String)>, tx: mpsc::Sender<Ev>) {
+    let Job { task, edit, effort, root, minutes, .. } = job;
     let (ctx_cap, trim_at, final_at) = cap;
     let t0 = Instant::now();
-    let mut log = Log(std::fs::File::create(&log_path).ok());
-    log.line(&format!("# Agent {}: {}\n\n**Task:** {task}\n", i + 1, title(&task)));
+    let mut log = Log(match &resume {
+        // a continued helper adds to its log
+        Some(_) => std::fs::OpenOptions::new().create(true).append(true).open(&log_path).ok(),
+        None => std::fs::File::create(&log_path).ok(),
+    });
+    match &resume {
+        Some((h, note)) => log.line(&format!("\n\n# Continued from its saved history ({} messages)\n\n{note}\n", h.len())),
+        None => log.line(&format!("# Agent {}: {}\n\n**Task:** {task}\n", i + 1, title(&task))),
+    }
+    if let Some(r) = &root {
+        log.line(&format!("**Project folder:** {}\n", r.display()));
+    }
     // kit's tools, plus the tools of the servers this task names
     let tools = {
         let base = tool_defs(edit);
@@ -1265,9 +1633,19 @@ fn agent(i: usize, run_id: String, task: String, edit: bool, effort: &'static st
     }
     // KIT_HELPER_READ_OLD=1: reads as long as the lead's, cut in the middle by head_tail below
     let read_cap = if env_is("KIT_HELPER_READ_OLD", "1") { crate::files::READ_CAP } else { HELPER_READ_CAP };
-    let mut st = State { run: edit, web: None, read_cap };
-    let system = format!("{}{}", SYSTEM.replace("__CAP__", &(ctx_cap / 1024).to_string()), extra.skill_text);
-    let mut msgs = vec![msg("system", &system), msg("user", &task)];
+    let mut st = State { run: edit, web: None, read_cap, root: root.clone(), lead: false };
+    let mut msgs = match resume {
+        Some((mut history, note)) => {
+            history.push(msg("user", &note));
+            history
+        }
+        None => {
+            let system = format!("{}{}{}", SYSTEM.replace("__CAP__", &(ctx_cap / 1024).to_string()), root_note(root.as_deref()), extra.skill_text);
+            vec![msg("system", &system), msg("user", &task)]
+        }
+    };
+    // how much of `msgs` can be sent again as it is: all of it at the top of a round, until the report is asked for
+    let mut safe = msgs.len();
     let (mut rounds, mut used, mut wrap, mut asked) = (0usize, 0u64, false, false);
     let (caps, keep_tools) = (helper_caps(), wrap_keeps_tools());
     // the last round was cut at its token cap / the report round was already asked again without tools
@@ -1276,11 +1654,16 @@ fn agent(i: usize, run_id: String, task: String, edit: bool, effort: &'static st
     let mut step_history: Vec<String> = Vec::new();
     let mut last_think = String::new();
     let mut compactions: usize = 0;
+    // retries of a round after the model server crashed, restarted or ran low on RAM (the gate restarts Basalt)
+    let mut engine_retries: usize = 0;
     let mut seen_force_gen = force_compact_state().0.load(std::sync::atomic::Ordering::SeqCst);
-    let task_dir = extract_worktree_hint(&task);
+    let task_dir = root.clone().or_else(|| extract_worktree_hint(&task));
     let mut last_dir: Option<PathBuf> = None;
-    let mut out = Outcome { report: String::new(), status: "done".into(), rounds: 0, tokens: 0, secs: 0, git: None };
+    let mut out = Outcome { report: String::new(), status: "done".into(), rounds: 0, tokens: 0, secs: 0, git: None, history: Vec::new() };
     loop {
+        if !asked {
+            safe = msgs.len();
+        }
         if is_killed(&run_id, i) {
             out.status = "killed".into();
             out.report = if !last_think.trim().is_empty() {
@@ -1313,7 +1696,7 @@ fn agent(i: usize, run_id: String, task: String, edit: bool, effort: &'static st
             msgs.push(msg("user", WRAP_UP));
             asked = true;
             if out.status == "done" {
-                out.status = if rounds >= MAX_ROUNDS { "wrapped up (round limit)".into() } else if Instant::now() >= deadline { "wrapped up (time limit)".into() } else { format!("wrapped up ({}k context)", ctx_cap / 1024) };
+                out.status = if rounds >= MAX_ROUNDS { "wrapped up (round limit)".into() } else if Instant::now() >= deadline { TIMED_OUT.into() } else { format!("wrapped up ({}k context)", ctx_cap / 1024) };
             }
         }
         let (max_tokens, effort) = round_limits(caps, wrap, edit, ctx_cap, used, effort);
@@ -1459,6 +1842,13 @@ fn agent(i: usize, run_id: String, task: String, edit: bool, effort: &'static st
                     continue;
                 }
             }
+            if is_engine_hiccup(&e) && engine_retries < ENGINE_RETRIES {
+                engine_retries += 1;
+                let _ = tx.send(Ev::Busy(i, format!("model server hiccup, retrying ({engine_retries}/{ENGINE_RETRIES})…")));
+                log.line(&format!("\n_(model server error: {e}; waiting {} s for the gate to bring Basalt back, then retrying the round)_", ENGINE_RETRY_WAIT.as_secs()));
+                std::thread::sleep(ENGINE_RETRY_WAIT);
+                continue;
+            }
             out.status = format!("failed: {e}");
             log.line(&format!("\n**Error:** {e}"));
             break;
@@ -1480,7 +1870,7 @@ fn agent(i: usize, run_id: String, task: String, edit: bool, effort: &'static st
         if cut_off {
             rounds += 1;
             let partial = content.rsplit("</think>").next().unwrap_or("").trim().to_string();
-            out.status = "stopped (time limit)".into();
+            out.status = TIMED_OUT.into();
             out.report = if partial.is_empty() { format!("(stopped while thinking) {}", tail(reasoning.trim(), 600)) } else { partial };
             log.line(&format!("\n## Stopped at the time limit\n\n{}", out.report));
             break;
@@ -1539,6 +1929,11 @@ fn agent(i: usize, run_id: String, task: String, edit: bool, effort: &'static st
                 "(no report)".into()
             };
             log.line(&format!("\n## Report\n\n{}", out.report));
+            if !asked {
+                // its own report closes the history, so a follow-up (agents_continue with text) reads on from it
+                msgs.push(msg("assistant", &out.report));
+                safe = msgs.len();
+            }
             break;
         }
         if !content.is_empty() {
@@ -1596,7 +1991,22 @@ fn agent(i: usize, run_id: String, task: String, edit: bool, effort: &'static st
                 }
             }
             if name == "ask_lead" {
-                question = Some(args.get("question").and_then(Json::str).unwrap_or("(no question given)").to_string());
+                let q = args.get("question").and_then(Json::str).unwrap_or("(no question given)").to_string();
+                log.line(&format!("\n## Question for the lead\n\n{q}"));
+                let _ = tx.send(Ev::Ask(i, q.clone()));
+                let asked_at = Instant::now();
+                match await_answer(&run_id, i, deadline) {
+                    Some(a) => {
+                        // waiting for the lead isn't the helper's working time
+                        deadline += asked_at.elapsed();
+                        log.line(&format!("\n**The lead answers** (after {} s): {a}", asked_at.elapsed().as_secs()));
+                        let _ = tx.send(Ev::Answered(i));
+                        msgs.push(Msg::Tool { id, content: format!("The lead answers: {a}") });
+                        continue;
+                    }
+                    None if is_killed(&run_id, i) => killed_mid_tools = true,
+                    None => question = Some(q),
+                }
                 break;
             }
             if name == "compact" {
@@ -1645,8 +2055,8 @@ fn agent(i: usize, run_id: String, task: String, edit: bool, effort: &'static st
         }
         if let Some(q) = question {
             out.status = "question".into();
-            out.report = format!("QUESTION for the lead: {q}");
-            log.line(&format!("\n## Question for the lead\n\n{q}"));
+            out.report = format!("QUESTION for the lead: {q}\n\n(No answer came within its time limit. agents_continue with agent {} and text = your answer resumes it from its saved history.)", i + 1);
+            log.line("\n_(no answer within the time limit: stopped)_");
             break;
         }
         if let Some(summary) = self_compact {
@@ -1697,6 +2107,12 @@ fn agent(i: usize, run_id: String, task: String, edit: bool, effort: &'static st
             wrap = true;
         }
     }
+    if out.status == TIMED_OUT {
+        out.report.push_str(&format!("\n\n(Timed out at its {minutes} min limit with the task unfinished. Its history is saved: agents_continue with agent {} resumes it where it stopped, no need to send the task again.)", i + 1));
+        log.line("\n_(timed out: agents_continue resumes it from its saved history)_");
+    }
+    msgs.truncate(safe);
+    out.history = msgs;
     out.rounds = rounds;
     out.secs = t0.elapsed().as_secs();
     out.git = task_dir.as_deref().and_then(probe_git_info).or_else(|| last_dir.as_deref().and_then(probe_git_info));
@@ -1728,6 +2144,13 @@ struct LiveAgent {
     uses: Vec<String>,
     tps: f32,
     git: Option<GitInfo>,
+    /// its context cap, in tokens (0 until it starts)
+    cap: u64,
+    /// when its last streamed token arrived, ms since 1970 (0 = none yet)
+    tok_at: u64,
+    /// agents_wait already gave the lead this agent's report (or the question it waits on): the panel needn't
+    /// post a message about it
+    told: bool,
 }
 
 /// What Bionic's agents panel shows: written to agents\live.js as `window.__kitAgents = {...}`
@@ -1868,7 +2291,8 @@ fn parse_log_max_tokens(tail: &str, pool: u64) -> u64 {
 /// describes Bionic's pool, so with helpers on a Basalt that answers the lead uses none of it (Basalt's own
 /// requests are in its `kv.used`, which `Limits::cap` reads).
 fn lead_tokens() -> u64 {
-    if crate::basalt::active_port().is_some() { 0 } else { read_lead_slot_tokens() }
+    // (a test's run doesn't depend on what the real Bionic's log says right now)
+    if cfg!(test) || crate::basalt::active_port().is_some() { 0 } else { read_lead_slot_tokens() }
 }
 
 pub fn read_lead_slot_tokens() -> u64 {
@@ -1960,7 +2384,7 @@ impl Live {
                     None => String::new(),
                 };
                 format!(
-                    "{{\"name\":{},\"title\":{},\"status\":{},\"action\":{},\"rounds\":{},\"tokens\":{},\"secs\":{},\"feed\":[{}],\"report\":{},\"think\":{},\"uses\":[{}],\"tps\":{:.1}{}}}",
+                    "{{\"name\":{},\"title\":{},\"status\":{},\"action\":{},\"rounds\":{},\"tokens\":{},\"secs\":{},\"feed\":[{}],\"report\":{},\"think\":{},\"uses\":[{}],\"tps\":{:.1},\"cap\":{},\"tokAt\":{},\"told\":{}{}}}",
                     q(&a.name),
                     q(&a.title),
                     q(&a.status),
@@ -1973,6 +2397,9 @@ impl Live {
                     q(&a.think),
                     a.uses.iter().map(|u| q(u)).collect::<Vec<_>>().join(","),
                     a.tps,
+                    a.cap,
+                    a.tok_at,
+                    a.told,
                     git_json
                 )
             })
@@ -2077,9 +2504,82 @@ pub fn clear_stale_run() {
             return;
         }
     }
-    let fixed = t.replacen("\"active\":true", "\"active\":false,\"interrupted\":true", 1).replace("\"status\":\"working\"", "\"status\":\"stopped\"");
+    let fixed = t.replacen("\"active\":true", "\"active\":false,\"interrupted\":true", 1).replace("\"status\":\"working\"", "\"status\":\"stopped\"").replace("\"status\":\"queued\"", "\"status\":\"stopped\"");
     let _g = live_lock();
     write_atomic(&p, &fixed);
+}
+
+/// Where one task of a run stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum St {
+    /// waiting for a free helper slot
+    Queued,
+    Running,
+    /// working, but waiting for the lead's answer to its question (it keeps its slot)
+    Asking,
+    Ended,
+}
+
+/// One task as the lead gave it.
+#[derive(Clone)]
+struct Job {
+    task: String,
+    name: String,
+    uses: Vec<String>,
+    edit: bool,
+    /// its time limit, counted from when it starts (not while it waits in the queue)
+    minutes: u64,
+    effort: &'static str,
+    /// its project folder: where `run` starts and relative paths resolve
+    root: Option<PathBuf>,
+}
+
+/// What `agents` and `agents_continue` hand a run.
+enum Add {
+    New(Job),
+    Resume { idx: usize, minutes: Option<u64>, text: String },
+}
+
+/// One task of a run, from queued to ended. Its messages stay for agents_continue.
+struct Entry {
+    job: Job,
+    state: St,
+    /// its context cap while it runs, in tokens
+    cap: u64,
+    outcome: Option<Outcome>,
+    history: Vec<Msg>,
+    /// set while it waits to be continued: what it is told first
+    resume: Option<String>,
+}
+
+/// A run: the tasks of one job, at most `lim.max` of them working at once. Kept after it ends (`Slot::prev`), so
+/// agents_continue can open it again.
+struct Run {
+    id: String,
+    dir: PathBuf,
+    model: String,
+    port: u16,
+    lim: Limits,
+    live: Live,
+    entries: Vec<Entry>,
+}
+
+/// What the lead's tools know of one task without asking the run thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Seat {
+    name: String,
+    state: St,
+    /// it has a saved history (it ran at least one round)
+    hist: bool,
+    /// it ended without finishing: timed out, killed, stopped, failed or an unanswered question
+    left: bool,
+}
+
+fn seats_of(run: &Run) -> Vec<Seat> {
+    run.entries
+        .iter()
+        .map(|e| Seat { name: e.job.name.clone(), state: e.state, hist: !e.history.is_empty(), left: e.outcome.as_ref().is_some_and(|o| o.status != "done") })
+        .collect()
 }
 
 /// The background run: the coordinator starts it and keeps working in its own slot (no idle
@@ -2094,6 +2594,22 @@ struct Slot {
     status: String,
     /// when the run finished; its reports wait for agents_wait until then + UNCOLLECTED
     done_at: Option<Instant>,
+    /// tasks and continues the run thread hasn't taken yet
+    pending: Vec<Add>,
+    /// the run is writing its final report: nothing can be added to it any more
+    closing: bool,
+    /// wakes the run thread when something is pending
+    wake: Option<mpsc::Sender<Ev>>,
+    /// every task of the run in order (the pending ones are not in yet)
+    roster: Vec<Seat>,
+    /// what agents_wait hands the lead next: (agent, whether it is that agent's final report, text)
+    news: Vec<(usize, bool, String)>,
+    /// agents whose final report the lead already has
+    told: Vec<bool>,
+    /// agents whose question (the one they wait on now) the lead already has
+    heard: Vec<bool>,
+    /// the finished run, for agents_continue
+    prev: Option<Box<Run>>,
 }
 
 /// How long finished reports nobody collected yet are kept from a new run (one kit serves every
@@ -2101,7 +2617,8 @@ struct Slot {
 /// that started the run to call agents_wait; a small model can't be told to come back later.
 const UNCOLLECTED: Duration = Duration::from_secs(60);
 
-/// What a second `agents` call hears while a run is busy or its reports aren't collected yet.
+/// What a second `agents` call hears while the last run's reports aren't collected yet (a run that is going takes
+/// the new tasks into its queue instead).
 const BUSY: &str = "Helper agents are busy with an earlier job. If you started it, call agents_wait to get its reports; otherwise try again later.";
 
 /// Whether a new run must wait: one is going, or the last one's reports were finished less than
@@ -2115,75 +2632,234 @@ fn slot() -> &'static (std::sync::Mutex<Slot>, std::sync::Condvar) {
     S.get_or_init(Default::default)
 }
 
-/// Starts the agents in the background and returns at once.
-pub fn start(tasks: Vec<String>, names: Vec<String>, uses: Vec<String>, edit: bool, minutes: u64, effort: String) -> Result<String, String> {
-    // where the helpers go, decided once (the gate whenever its Basalt is up or the lead is on it; never Bionic's
-    // own model beside a Basalt), then how many the model has slots for and the pool they share
-    let route = helper_route()?;
-    let lim = route_limits(&route);
-    lim.check(tasks.len())?;
-    let fresh = || Slot { active: true, result: None, last_report: None, status: format!("{} agents starting", tasks.len()), done_at: None };
-    if crate::serial() {
-        // KIT_SERIAL=1: the old check, with the lock held over it (one chat at a time, so the
-        // caller's own run)
-        let mut g = slot().0.lock().map_err(|_| "agents state poisoned")?;
-        if g.active {
-            return Err("agents are still working: call agents_wait for their reports first".into());
-        }
-        // check the model now, so the coordinator hears about a problem right away
-        route_model(&route)?;
-        *g = fresh();
-    } else {
-        // calls run side by side now, so this may be another chat: agents_wait would hand it the
-        // first chat's reports
-        let busy = |m: &std::sync::Mutex<Slot>| m.lock().map(|g| slot_busy(&g)).map_err(|_| "agents state poisoned");
-        if busy(&slot().0)? {
-            return Err(BUSY.into());
-        }
-        // the model check is an HTTP call (and may start the server): not under the lock, which
-        // agents_wait and the heartbeat also take. Check the model now, so the coordinator hears
-        // about a problem right away.
-        route_model(&route)?;
-        let mut g = slot().0.lock().map_err(|_| "agents state poisoned")?;
-        // another call may have started a run while the model was checked
-        if slot_busy(&g) {
-            return Err(BUSY.into());
-        }
-        *g = fresh();
-    }
-    let n = tasks.len();
-    let lead_tok = lead_tokens();
-    let live_cap = lim.cap(n, lead_tok)?;
-    std::thread::spawn(move || {
+/// A new, empty run in its own log folder.
+fn new_run(model: String, port: u16, lim: Limits, effort: &str) -> Run {
+    let t = sys::local_time();
+    let id = format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second);
+    let dir = data_dir().join("agents").join(&id);
+    let _ = std::fs::create_dir_all(&dir);
+    prune_runs(&data_dir().join("agents"), KEEP_RUNS);
+    clear_kill_signals(&id);
+    let live = Live { run: id.clone(), model: model.clone(), effort: effort.to_string(), logs: dir.display().to_string(), started: epoch_ms(), ctx_cap: 0, agents: Vec::new() };
+    Run { id, dir, model, port, lim, live, entries: Vec::new() }
+}
+
+/// Starts the run thread for `run` (a new run, or a finished one that agents_continue opens again). The caller
+/// holds the slot's lock and has put the first work into `g.pending`.
+fn launch(g: &mut Slot, mut run: Run) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel();
+    g.wake = Some(tx.clone());
+    g.active = true;
+    g.closing = false;
+    g.result = None;
+    g.done_at = None;
+    let spawned = std::thread::Builder::new().name("kit-run".into()).spawn(move || {
         let mut progress = |s: &str| {
             if let Ok(mut g) = slot().0.lock() {
                 g.status = s.to_string();
             }
             slot().1.notify_all();
         };
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&tasks, &names, &uses, edit, minutes, &effort, lim, &route, &mut progress)))
-            .unwrap_or_else(|_| Err("agents failed inside kit (a bug)".into()));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_loop(&mut run, tx, rx, &mut progress)));
         if let Ok(mut g) = slot().0.lock() {
             g.active = false;
-            if let Ok(ref txt) = r {
-                g.last_report = Some(txt.clone());
-            }
-            g.result = Some(r);
+            g.closing = false;
+            g.wake = None;
+            g.pending.clear();
+            g.news.clear();
             g.done_at = Some(Instant::now());
+            match r {
+                Ok(Ok((fresh, full))) => {
+                    g.last_report = Some(full);
+                    g.result = Some(Ok(fresh));
+                    g.roster = seats_of(&run);
+                    g.prev = Some(Box::new(run));
+                }
+                Ok(Err(e)) => g.result = Some(Err(e)),
+                // a run that broke half-way isn't opened again
+                Err(_) => g.result = Some(Err("agents failed inside kit (a bug)".into())),
+            }
         }
         slot().1.notify_all();
     });
+    if let Err(e) = spawned {
+        // the closure (with the run and the channel) was dropped
+        g.active = false;
+        g.wake = None;
+        g.pending.clear();
+        return Err(format!("kit couldn't start the helpers' thread: {e}"));
+    }
+    Ok(())
+}
+
+/// The `agents` tool: starts a run in the background and returns at once, or, while one is going, adds the tasks
+/// to its queue. `root` is the helpers' project folder (else a task's own PROJECT ROOT line, else the client's
+/// workspace root).
+pub fn start(tasks: Vec<String>, names: Vec<String>, uses: Vec<String>, edit: bool, minutes: u64, effort: String, root: Option<&str>) -> Result<String, String> {
+    if tasks.is_empty() {
+        return Err("give at least one task".into());
+    }
+    let root = match root {
+        Some(r) => Some(abs_dir(r).ok_or_else(|| format!("root {r} isn't an existing absolute folder: write it like C:/Users/me/project"))?),
+        None => None,
+    };
+    let eff = api_effort(&effort);
+    let n = tasks.len();
+    let root_s = root.clone().or_else(default_root).map(|r| format!(" Project folder: {}.", r.display())).unwrap_or_default();
+    // the tasks as jobs, the first of them being task number `first` + 1 of its run
+    let jobs = move |first: usize| -> Vec<Add> {
+        tasks
+            .into_iter()
+            .enumerate()
+            .map(|(k, task)| {
+                let name = names.get(k).filter(|x| !x.is_empty()).cloned().unwrap_or_else(|| format!("Agent {}", first + k + 1));
+                let root = root.clone().or_else(|| root_from_task(&task)).or_else(default_root);
+                Add::New(Job { task, name, uses: uses.clone(), edit, minutes, effort: eff, root })
+            })
+            .collect()
+    };
+    let mode_s = if edit { "edit+run" } else { "read-only (pass edit=true for write/run)" };
+    {
+        // a run is going: its queue takes the tasks, and each starts when a helper slot frees
+        let mut g = slot().0.lock().map_err(|_| "agents state poisoned")?;
+        if g.active && !g.closing {
+            let have = g.roster.len() + g.pending.iter().filter(|a| matches!(a, Add::New(_))).count();
+            if have + n > MAX_RUN_TASKS {
+                return Err(format!("this job already has {have} tasks and a job holds at most {MAX_RUN_TASKS}: collect it with agents_wait, then start a new one"));
+            }
+            g.pending.extend(jobs(have));
+            if let Some(w) = &g.wake {
+                let _ = w.send(Ev::Wake);
+            }
+            return Ok(format!(
+                "Added {n} task(s) to the running job as agent {}{} ({mode_s}, {minutes} min limit each from its start).{root_s} Each starts the moment a helper slot is free. Don't poll: do your own part or end your turn; kit posts a message here when helpers finish or ask.",
+                have + 1,
+                if n > 1 { format!("-{}", have + n) } else { String::new() }
+            ));
+        }
+    }
+    // where the helpers go, decided once (the gate whenever its Basalt is up or the lead is on it; never Bionic's
+    // own model beside a Basalt), then how many the model has slots for and the pool they share
+    let route = helper_route()?;
+    let lim = route_limits(&route);
+    lim.check(n)?;
+    // calls run side by side, so this may be another chat: agents_wait would hand it the first chat's reports
+    if slot().0.lock().map(|g| slot_busy(&g)).map_err(|_| "agents state poisoned")? {
+        return Err(BUSY.into());
+    }
+    // the model check is an HTTP call (and may start the server): not under the lock, which
+    // agents_wait and the heartbeat also take. Check the model now, so the coordinator hears
+    // about a problem right away.
+    let model = route_model(&route)?;
+    let lead_tok = lead_tokens();
+    let width = n.min(lim.max);
+    let live_cap = next_cap(&lim, None, lead_tok, 0, 0, width)?;
+    if let Some(kv) = lim.kv {
+        note_ceiling(lim.slots, kv.ceiling);
+    }
+    {
+        let mut g = slot().0.lock().map_err(|_| "agents state poisoned")?;
+        // another call may have started a run while the model was checked
+        if slot_busy(&g) {
+            return Err(BUSY.into());
+        }
+        *g = Slot { status: format!("{n} agents starting"), pending: jobs(0), ..Default::default() };
+        launch(&mut g, new_run(model, route.port(), lim, eff))?;
+    }
     heartbeat();
     let warn = if lead_tok > LEAD_RESERVE {
         format!(" Note: Lead context is high (~{}k / {}k), so helpers were auto-capped to {}k each with auto-compaction. Compact Lead or start a fresh chat soon.", lead_tok / 1024, lim.pool / 1000, live_cap.0 / 1024)
     } else {
         String::new()
     };
-    let mode_s = if edit { "edit+run" } else { "read-only (pass edit=true for write/run)" };
+    let queued = if n > width { format!(" {width} work now, {} wait in the queue and start as helpers finish.", n - width) } else { String::new() };
     Ok(format!(
-        "Started {n} agents in the background ({mode_s}, {minutes} min limit, {}k of context each, auto-compaction enabled).{warn} Do your own part of the job now with your tools; when you're done, call agents_wait to get their reports.",
+        "Started {n} agents in the background ({mode_s}, {minutes} min limit each, {}k of context each, auto-compaction enabled).{queued}{root_s}{warn} Don't poll agents_wait: do your own part of the job now with your tools, or end your turn. kit posts a message in this chat when helpers finish or ask a question; then collect with agents_wait (seconds 5).",
         live_cap.0 / 1024
     ))
+}
+
+/// Which helpers agents_continue restarts: the stopped one(s) `target` names, or with "all" every one that ended
+/// without finishing. Only a helper that ended and has a saved history can be continued.
+fn to_continue(target: &str, seats: &[Seat]) -> Result<Vec<usize>, String> {
+    let names: Vec<String> = seats.iter().map(|s| s.name.clone()).collect();
+    let all = target.trim().eq_ignore_ascii_case("all");
+    let picks: Vec<usize> = pick(target, &names).into_iter().filter(|&k| seats[k].state == St::Ended && seats[k].hist && (!all || seats[k].left)).collect();
+    if picks.is_empty() {
+        let can: Vec<String> = seats.iter().enumerate().filter(|(_, s)| s.state == St::Ended && s.hist).map(|(k, s)| format!("{} ({})", k + 1, s.name)).collect();
+        return Err(format!(
+            "no stopped helper matches \"{}\". Can be continued: {}. A helper that still works can't be, and one that never started has no history: give its task to agents again.",
+            target.trim(),
+            if can.is_empty() { "none".to_string() } else { can.join(", ") }
+        ));
+    }
+    Ok(picks)
+}
+
+/// The `agents_continue` tool: a helper that timed out (or was killed, stopped, or finished) starts again from its
+/// saved messages, in the run that is going or by opening the finished run again.
+pub fn continue_agent(target: &str, minutes: Option<u64>, text: Option<&str>) -> Result<String, String> {
+    const GONE: &str = "no helper history is saved (it is kept until the next new agents run, and not across a restart of Bionic): give the task to agents again";
+    let text = text.unwrap_or("").trim().to_string();
+    let adds = |picks: &[usize]| -> Vec<Add> { picks.iter().map(|&idx| Add::Resume { idx, minutes, text: text.clone() }).collect() };
+    let said = |picks: &[usize], seats: &[Seat]| {
+        let who: Vec<String> = picks.iter().map(|&k| format!("{} ({})", k + 1, seats[k].name)).collect();
+        format!("Continuing agent {} from its saved history; it starts as soon as a helper slot is free. Don't poll: kit posts a message here when it finishes or asks.", who.join(", "))
+    };
+    {
+        let mut g = slot().0.lock().map_err(|_| "agents state poisoned")?;
+        if g.active {
+            if g.closing {
+                return Err("the job is just finishing: call agents_wait for its reports, then agents_continue again".into());
+            }
+            let waiting: Vec<usize> = g.pending.iter().filter_map(|a| if let Add::Resume { idx, .. } = a { Some(*idx) } else { None }).collect();
+            let picks: Vec<usize> = to_continue(target, &g.roster)?.into_iter().filter(|k| !waiting.contains(k)).collect();
+            if picks.is_empty() {
+                return Ok("That helper is already being continued.".into());
+            }
+            g.pending.extend(adds(&picks));
+            if let Some(w) = &g.wake {
+                let _ = w.send(Ev::Wake);
+            }
+            return Ok(said(&picks, &g.roster));
+        }
+        // the run has finished: check the request before the model is asked about
+        to_continue(target, &seats_of(g.prev.as_deref().ok_or(GONE)?))?;
+    }
+    let route = helper_route()?;
+    let lim = route_limits(&route);
+    if lim.max == 0 {
+        return Err(ONE_SLOT.into());
+    }
+    let model = route_model(&route)?;
+    let msg = {
+        let mut g = slot().0.lock().map_err(|_| "agents state poisoned")?;
+        if g.active {
+            return Err("a job started meanwhile: call agents_continue again".into());
+        }
+        let mut run = *g.prev.take().ok_or(GONE)?;
+        let roster = seats_of(&run);
+        let picks = match to_continue(target, &roster) {
+            Ok(p) => p,
+            Err(e) => {
+                g.prev = Some(Box::new(run));
+                return Err(e);
+            }
+        };
+        (run.model, run.port, run.lim) = (model.clone(), route.port(), lim);
+        run.live.model = model;
+        g.pending = adds(&picks);
+        g.told.resize(roster.len(), false);
+        g.heard.resize(roster.len(), false);
+        g.news.clear();
+        g.status = "continuing".into();
+        let msg = said(&picks, &roster);
+        g.roster = roster;
+        launch(&mut g, run)?;
+        msg
+    };
+    heartbeat();
+    Ok(msg)
 }
 
 /// live.js marked as collected (the coordinator has the reports): the panel drops its dot.
@@ -2192,6 +2868,39 @@ fn mark_collected(t: &str) -> String {
         return t.to_string();
     }
     t.replacen("\"active\":false,", "\"active\":false,\"collected\":true,", 1)
+}
+
+/// One agent of live.js as a line of agents_status, enough to tell a stuck helper from a working one: its state,
+/// rounds, context of its cap, how long ago its last token streamed in, and what it is doing.
+fn status_line(k: usize, a: &Json, now_ms: u64) -> String {
+    let s = |key: &str| a.get(key).and_then(Json::str).unwrap_or("");
+    let n = |key: &str| a.get(key).and_then(Json::num).unwrap_or(0.0) as u64;
+    let (st, act) = (s("status"), s("action"));
+    let head = format!("- {} {}: {st}", k + 1, s("name"));
+    let ctx = if n("cap") > 0 { format!("ctx {}k/{}k", n("tokens") / 1024, n("cap") / 1024) } else { format!("ctx {}k", n("tokens") / 1024) };
+    match st {
+        "queued" => format!("{head}{}", if act.is_empty() { String::new() } else { format!(" ({act})") }),
+        "working" => {
+            let tok = match n("tokAt") {
+                0 => "no token yet (reading its prompt)".to_string(),
+                t => format!("last token {} s ago", now_ms.saturating_sub(t) / 1000),
+            };
+            format!("{head}, {} rounds, {ctx}, {tok}{}", n("rounds"), if act.is_empty() { String::new() } else { format!(", now: {}", cut(act, 80)) })
+        }
+        "question" => format!("{head} (waiting for agents_answer), {} rounds, {ctx}: {}", n("rounds"), cut(s("report"), 300)),
+        _ => {
+            let git = a
+                .get("git")
+                .and_then(|g| {
+                    let br = g.get("branch").and_then(Json::str)?;
+                    let d = g.get("dirty").and_then(Json::num).unwrap_or(0.0) as usize;
+                    let p = g.get("path").and_then(Json::str).unwrap_or("");
+                    Some(format!(" [git: {br} · {}{}]", if d == 0 { "clean".to_string() } else { format!("{d} dirty") }, if p.is_empty() { String::new() } else { format!(" @ {p}") }))
+                })
+                .unwrap_or_default();
+            format!("{head} ({} rounds, {ctx}, {} s){git}", n("rounds"), n("secs"))
+        }
+    }
 }
 
 /// Non-blocking 1 ms status check for Lead: shows live helper progress (rounds, ctx, status)
@@ -2224,26 +2933,12 @@ pub fn status(include_reports: bool) -> Result<String, String> {
         if active { "active" } else { "finished" },
         if gpu_tps > 0.5 { format!(", {:.0} GPU tok/s", gpu_tps) } else { String::new() }
     )];
+    let now = epoch_ms();
     if let Some(Json::Arr(arr)) = j.get("agents") {
-        for a in arr {
-            let name = a.get("name").and_then(Json::str).unwrap_or("?");
-            let st = a.get("status").and_then(Json::str).unwrap_or("?");
-            let rounds = a.get("rounds").and_then(Json::num).unwrap_or(0.0) as u64;
-            let tok = a.get("tokens").and_then(Json::num).unwrap_or(0.0) as u64;
-            let act = a.get("action").and_then(Json::str).unwrap_or("");
-            let rep = a.get("report").and_then(Json::str).unwrap_or("").trim();
-            let git_tag = a.get("git").and_then(|g| {
-                let br = g.get("branch").and_then(Json::str)?;
-                let d = g.get("dirty").and_then(Json::num).unwrap_or(0.0) as usize;
-                let p = g.get("path").and_then(Json::str).unwrap_or("");
-                Some(format!(" [git: {br} · {}{}]", if d == 0 { "clean".to_string() } else { format!("{d} dirty") }, if p.is_empty() { String::new() } else { format!(" @ {p}") }))
-            }).unwrap_or_default();
-            out.push(format!(
-                "- {name}: {st} ({rounds}r, {}k{}){git_tag}",
-                tok / 1024,
-                if !act.is_empty() && st == "working" { format!(", {}", cut(act, 60)) } else { String::new() }
-            ));
-            if include_reports && !rep.is_empty() {
+        for (k, a) in arr.iter().enumerate() {
+            out.push(status_line(k, a, now));
+            let (st, rep) = (a.get("status").and_then(Json::str).unwrap_or(""), a.get("report").and_then(Json::str).unwrap_or("").trim());
+            if include_reports && !rep.is_empty() && st != "question" {
                 out.push(format!("  Report: {}", cut(rep, 600)));
             }
         }
@@ -2251,8 +2946,8 @@ pub fn status(include_reports: bool) -> Result<String, String> {
     Ok(out.join("\n"))
 }
 
-/// Waits up to `seconds` for the running agents: their reports when they're done, else where
-/// they are so far.
+/// Waits up to `seconds` for the helpers: the whole job's reports when it is done; before that, as soon as there
+/// is one, what is new (a finished helper's report, a helper's question); else where they all stand.
 pub fn wait(seconds: u64, progress: &mut dyn FnMut(&str)) -> Result<String, String> {
     let (m, cv) = slot();
     let until = Instant::now() + Duration::from_secs(seconds);
@@ -2261,6 +2956,7 @@ pub fn wait(seconds: u64, progress: &mut dyn FnMut(&str)) -> Result<String, Stri
     loop {
         if let Some(r) = g.result.take() {
             // the coordinator has the reports now: the panel drops its question dot
+            g.told.iter_mut().for_each(|t| *t = true);
             let p = live_path();
             let _l = live_lock();
             if let Ok(t) = std::fs::read_to_string(&p) {
@@ -2271,9 +2967,30 @@ pub fn wait(seconds: u64, progress: &mut dyn FnMut(&str)) -> Result<String, Stri
         if !g.active {
             return Err("no agents are running; start some with the agents tool".into());
         }
+        if !g.news.is_empty() {
+            let news = std::mem::take(&mut g.news);
+            let mut out = String::new();
+            for (i, last_word, text) in &news {
+                let list = if *last_word { &mut g.told } else { &mut g.heard };
+                if let Some(t) = list.get_mut(*i) {
+                    *t = true;
+                }
+                out.push_str(text);
+                out.push_str("\n\n");
+            }
+            // live.js then says the lead has these, so the panel doesn't announce them again
+            if let Some(w) = &g.wake {
+                let _ = w.send(Ev::Wake);
+            }
+            let left = g.roster.iter().filter(|s| s.state != St::Ended).count();
+            drop(g);
+            out.push_str(&format!("{left} helper(s) still working or queued. Don't poll: answer a question with agents_answer, add tasks with agents, do your own part or end your turn; kit posts a message here when the next one finishes."));
+            return Ok(out);
+        }
         let now = Instant::now();
         if now >= until {
-            return Ok(format!("Still working after {seconds} s ({}). Call agents_wait again, or keep working on your own part.", g.status));
+            drop(g);
+            return Ok(format!("Still working after {seconds} s.\n{}\nDon't poll: do your own part or end your turn; kit posts a message here when a helper finishes or asks.", status(false)?));
         }
         let (ng, _) = cv.wait_timeout(g, (until - now).min(Duration::from_secs(10))).map_err(|_| "agents state poisoned")?;
         g = ng;
@@ -2324,62 +3041,258 @@ fn prune_runs(dir: &Path, keep: usize) {
     }
 }
 
-/// Runs the agents and returns their reports. `progress` gets a line as each one works.
-#[allow(clippy::too_many_arguments)]
-pub fn run(tasks: &[String], names: &[String], uses: &[String], edit: bool, minutes: u64, effort: &str, lim: Limits, route: &Route, progress: &mut dyn FnMut(&str)) -> Result<String, String> {
-    let effort = api_effort(effort);
-    lim.check(tasks.len())?;
-    let cap = lim.cap(tasks.len(), lead_tokens()).unwrap_or_else(|_| lim.cap_idle(tasks.len()));
-    // the route `start` decided: asked again here, one slow /props probe could send the run to Bionic's server
-    let port = route.port();
-    let model = route_model(route)?;
-    let t = sys::local_time();
-    let run_id = format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second);
-    let dir = data_dir().join("agents").join(&run_id);
-    let _ = std::fs::create_dir_all(&dir);
-    prune_runs(&data_dir().join("agents"), KEEP_RUNS);
-    clear_kill_signals(&run_id);
-    let deadline = Instant::now() + Duration::from_secs(minutes * 60);
-    let t0 = Instant::now();
-    let (tx, rx) = mpsc::channel();
-    // each agent gets the tool servers and skills its task names (or the coordinator's `use`)
-    let mut cache = std::collections::HashMap::new();
-    let mut given: Vec<Vec<String>> = Vec::new();
-    for (i, task) in tasks.iter().enumerate() {
-        let extra = extras_for(task, uses, &mut cache);
-        given.push(extra.names.clone());
-        let (tx, task, model, run_id_c) = (tx.clone(), task.clone(), model.clone(), run_id.clone());
-        let log = dir.join(format!("agent-{}.md", i + 1));
-        std::thread::spawn(move || {
-            // a bug in one helper becomes its failed report instead of a silently missing one
-            let started = Instant::now();
-            let done = tx.clone();
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent(i, run_id_c, task, edit, effort, extra, port, model, deadline, cap, log, tx))).is_err() {
-                let report = "(no report: this helper failed inside kit)".to_string();
-                let _ = done.send(Ev::Done(i, Outcome { report, status: "failed: a bug in kit".into(), rounds: 0, tokens: 0, secs: started.elapsed().as_secs(), git: None }));
-            }
-        });
-    }
-    drop(tx);
-    let mut done: Vec<Option<Outcome>> = (0..tasks.len()).map(|_| None).collect();
-    let mut live = Live {
-        run: dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-        model: model.clone(),
-        effort: effort.to_string(),
-        logs: dir.display().to_string(),
-        started: epoch_ms(),
-        ctx_cap: cap.0,
-        agents: tasks.iter().zip(&given).enumerate().map(|(k, (t, g))| LiveAgent { name: names.get(k).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| format!("Agent {}", k + 1)), title: title(t), status: "working".into(), action: "starting".into(), uses: g.clone(), ..Default::default() }).collect(),
+/// One finished helper as the lead reads it.
+fn section(i: usize, name: &str, task: &str, o: &Outcome) -> String {
+    let git_line = match &o.git {
+        Some(g) => format!("\nGit: `{}` on `{}` ({})\n", g.path, g.branch, if g.dirty == 0 { "clean".to_string() } else { format!("{} dirty", g.dirty) }),
+        None => String::new(),
     };
-    live.write(true);
+    format!("## {}. {}: {} ({}, {} rounds, {}k tokens, {} s){git_line}\n{}\n", i + 1, name, title(task), o.status, o.rounds, o.tokens / 1000, o.secs, o.report)
+}
+
+/// Task `i` of the run has ended with `o`: its card, its history, and the news for the lead's next agents_wait.
+fn finish(run: &mut Run, i: usize, mut o: Outcome) {
+    let e = &mut run.entries[i];
+    e.state = St::Ended;
+    if !o.history.is_empty() {
+        // (a continued helper that broke before its first round keeps the history it had)
+        e.history = std::mem::take(&mut o.history);
+    }
+    let a = &mut run.live.agents[i];
+    a.status = o.status.clone();
+    a.action = String::new();
+    a.tps = 0.0;
+    // Compact finished agent state immediately: clear live thinking text, keep only
+    // the last 4 feed items, and cap the report shown/returned to Lead (full report
+    // stays on disk in agent-N.md).
+    a.think.clear();
+    if a.feed.len() > 4 {
+        let drop_n = a.feed.len() - 4;
+        a.feed.drain(..drop_n);
+    }
+    a.rounds = o.rounds;
+    a.tokens = o.tokens;
+    a.secs = o.secs;
+    a.git = o.git.clone();
+    o.report = head_tail(&o.report, 1600, 600);
+    a.report = o.report.clone();
+    let text = section(i, &a.name, &e.job.task, &o);
+    e.outcome = Some(o);
+    if let Ok(mut g) = slot().0.lock() {
+        if let Some(t) = g.told.get_mut(i) {
+            *t = false;
+        }
+        g.news.push((i, true, text));
+    }
+}
+
+/// The outcome of a task that ended without running a round.
+fn unrun(status: String, report: String) -> Outcome {
+    Outcome { report, status, rounds: 0, tokens: 0, secs: 0, git: None, history: Vec::new() }
+}
+
+/// Writes the run's live.js, with what the lead has already been handed (its agents_wait calls) marked on each card.
+fn write_live(run: &mut Run, active: bool) {
+    if let Ok(g) = slot().0.lock() {
+        for (k, (a, e)) in run.live.agents.iter_mut().zip(&run.entries).enumerate() {
+            let list = if e.state == St::Asking { &g.heard } else { &g.told };
+            a.told = e.state != St::Queued && e.state != St::Running && list.get(k).copied().unwrap_or(false);
+        }
+    }
+    run.live.write(active);
+}
+
+/// Starts task `k` of the run on its own thread with the context limits `cap`.
+fn spawn_agent(run: &mut Run, k: usize, cap: (u64, u64, u64), cache: &mut std::collections::HashMap<String, Result<Vec<String>, String>>, tx: &mpsc::Sender<Ev>) {
+    let e = &mut run.entries[k];
+    // each agent gets the tool servers and skills its task names (or the coordinator's `use`)
+    let extra = extras_for(&e.job.task, &e.job.uses, cache);
+    e.state = St::Running;
+    e.cap = cap.0;
+    // a continued helper starts from a copy of its history, so a start that breaks doesn't lose it
+    let resume = e.resume.take().map(|note| (e.history.clone(), note));
+    // a kill or an answer meant for an earlier life of this task isn't for this one
+    kill_flags()[k].store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = std::fs::remove_file(kill_signal_path(&run.id, k));
+    if let Ok(mut m) = mail().0.lock() {
+        m[k] = Mail::default();
+    }
+    let a = &mut run.live.agents[k];
+    a.status = "working".into();
+    a.action = if resume.is_some() { "continuing".into() } else { "starting".into() };
+    a.uses = extra.names.clone();
+    a.cap = cap.0;
+    a.tok_at = 0;
+    if run.live.ctx_cap == 0 {
+        run.live.ctx_cap = cap.0;
+    }
+    let deadline = Instant::now() + Duration::from_secs(e.job.minutes * 60);
+    let (tx, job, model, run_id, port) = (tx.clone(), e.job.clone(), run.model.clone(), run.id.clone(), run.port);
+    let log = run.dir.join(format!("agent-{}.md", k + 1));
+    std::thread::spawn(move || {
+        // a bug in one helper becomes its failed report instead of a silently missing one
+        let started = Instant::now();
+        let done = tx.clone();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent(k, run_id, job, extra, port, model, deadline, cap, log, resume, tx))).is_err() {
+            let mut o = unrun("failed: a bug in kit".into(), "(no report: this helper failed inside kit)".into());
+            o.secs = started.elapsed().as_secs();
+            let _ = done.send(Ev::Done(k, o));
+        }
+    });
+}
+
+/// Runs the tasks of `run` until none works or waits: takes what the lead adds, starts each queued task the
+/// moment a helper slot is free, and keeps live.js and the lead's news up to date. Returns the reports as
+/// (what the lead hasn't read yet, all of them). `progress` gets a line as each helper works.
+fn run_loop(run: &mut Run, tx: mpsc::Sender<Ev>, rx: mpsc::Receiver<Ev>, progress: &mut dyn FnMut(&str)) -> Result<(String, String), String> {
+    const POISONED: &str = "agents state poisoned";
+    let t0 = Instant::now();
+    let mut cache = std::collections::HashMap::new();
     let mut last_write = Instant::now();
-    for ev in rx {
+    // the pool-wide brake (Basalt only): probe its live pool now and then, force a compaction when it is nearly full
+    let mut last_probe = Instant::now();
+    let mut last_brake: Option<Instant> = None;
+    // look for queued tasks to start: something changed, or the pool was too full a moment ago
+    let mut try_start = true;
+    let mut retry_at: Option<Instant> = None;
+    let told = loop {
+        // the cards changed in a way the panel and the lead's tools should see now
+        let mut changed = false;
+        // what the lead added since the last look
+        let adds = {
+            let mut g = slot().0.lock().map_err(|_| POISONED)?;
+            let adds = std::mem::take(&mut g.pending);
+            for a in &adds {
+                if let Add::New(j) = a {
+                    g.roster.push(Seat { name: j.name.clone(), state: St::Queued, hist: false, left: false });
+                    g.told.push(false);
+                    g.heard.push(false);
+                }
+            }
+            adds
+        };
+        for add in adds {
+            (try_start, changed) = (true, true);
+            match add {
+                Add::New(job) => {
+                    run.live.agents.push(LiveAgent { name: job.name.clone(), title: title(&job.task), status: "queued".into(), ..Default::default() });
+                    run.entries.push(Entry { job, state: St::Queued, cap: 0, outcome: None, history: Vec::new(), resume: None });
+                }
+                Add::Resume { idx, minutes, text } => {
+                    let Some(e) = run.entries.get_mut(idx).filter(|e| e.state == St::Ended && !e.history.is_empty()) else { continue };
+                    if let Some(m) = minutes {
+                        e.job.minutes = m;
+                    }
+                    e.resume = Some(resume_note(e.outcome.as_ref().map_or("stopped", |o| o.status.as_str()), e.job.minutes, &text));
+                    e.state = St::Queued;
+                    e.outcome = None;
+                    kill_flags()[idx].store(false, std::sync::atomic::Ordering::SeqCst);
+                    let _ = std::fs::remove_file(kill_signal_path(&run.id, idx));
+                    let a = &mut run.live.agents[idx];
+                    a.status = "queued".into();
+                    a.action = "to be continued from its saved history".into();
+                    a.report.clear();
+                    a.git = None;
+                }
+            }
+        }
+        // a queued task the lead killed never starts
+        for k in 0..run.entries.len() {
+            // (the lead's agents_kill sets the flag, the panel's button writes the file)
+            if run.entries[k].state == St::Queued && is_killed(&run.id, k) {
+                finish(run, k, unrun("killed".into(), "(killed while it waited in the queue)".into()));
+                progress(&format!("agent {} killed", k + 1));
+                changed = true;
+            }
+        }
+        if try_start || retry_at.is_some_and(|t| Instant::now() >= t) {
+            (try_start, retry_at) = (false, None);
+            let states: Vec<St> = run.entries.iter().map(|e| e.state).collect();
+            let ready = to_start(&states, run.lim.max);
+            if !ready.is_empty() {
+                let working = |e: &&Entry| matches!(e.state, St::Running | St::Asking);
+                let (running, held): (usize, u64) = (run.entries.iter().filter(working).count(), run.entries.iter().filter(working).map(|e| e.cap).sum());
+                let kv_now = run.lim.kv.and_then(|kv| crate::basalt::status(run.port, kv.lead)).map(|info| info.detail.kv);
+                match next_cap(&run.lim, kv_now, lead_tokens(), running, held, ready.len()) {
+                    Ok(cap) => {
+                        for k in ready {
+                            if is_killed(&run.id, k) {
+                                // killed from the panel while it waited
+                                finish(run, k, unrun("killed".into(), "(killed while it waited in the queue)".into()));
+                                try_start = true;
+                                continue;
+                            }
+                            spawn_agent(run, k, cap, &mut cache, &tx);
+                            progress(&format!("agent {} started ({}k context)", k + 1, cap.0 / 1024));
+                        }
+                    }
+                    // the pool has no room and nothing runs that would free some: these can't start
+                    Err(e) if running == 0 => {
+                        for k in ready {
+                            finish(run, k, unrun(format!("failed: {e}"), format!("(not started) {e}")));
+                        }
+                        try_start = true;
+                    }
+                    // helpers are working: look again when one ends, and in a moment
+                    Err(_) => retry_at = Some(Instant::now() + Duration::from_secs(5)),
+                }
+                changed = true;
+            }
+        }
+        let busy = run.entries.iter().any(|e| e.state != St::Ended);
+        if changed || !busy {
+            // the lead's tools see every task's state; with nothing working or waiting, and nothing new, the run is over
+            let mut g = slot().0.lock().map_err(|_| POISONED)?;
+            g.roster = seats_of(run);
+            if !busy && g.pending.is_empty() {
+                g.closing = true;
+                g.wake = None;
+                // the final report carries what agents_wait hasn't handed out
+                g.news.clear();
+                break g.told.clone();
+            }
+            if !busy {
+                continue;
+            }
+        }
+        if changed {
+            write_live(run, true);
+            last_write = Instant::now();
+            slot().1.notify_all();
+        }
+        if try_start {
+            continue;
+        }
+        let ev = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(ev) => Some(ev),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("the helpers' channel closed (a bug in kit)".into()),
+        };
+        if let Some(kv) = run.lim.kv {
+            if last_probe.elapsed() >= PRESSURE_PROBE && last_brake.is_none_or(|b| b.elapsed() >= PRESSURE_COOLDOWN) {
+                last_probe = Instant::now();
+                if let Some(info) = crate::basalt::status(run.port, kv.lead) {
+                    let k = info.detail.kv;
+                    if pool_pressed(k.used, k.ceiling) {
+                        last_brake = Some(Instant::now());
+                        let note = format!("the shared KV pool is {}% full ({}k of {}k): finish this step, keep your digest short, and wrap up if you're past your target", k.used * 100 / k.ceiling, k.used / 1024, k.ceiling / 1024);
+                        match compact_all(Some(&note)) {
+                            Ok(_) => progress(&format!("pool brake: {note}")),
+                            Err(e) => progress(&format!("pool brake failed: {e}")),
+                        }
+                    }
+                }
+            }
+        }
+        let Some(ev) = ev else { continue };
         let mut urgent = true;
         let t = t0.elapsed().as_secs();
         match ev {
+            // (the lead added work or collected news: the next look at the queue and the next write show it)
+            Ev::Wake => {}
             Ev::Note(i, s) => {
                 progress(&format!("agent {}: {s}", i + 1));
-                let a = &mut live.agents[i];
+                let a = &mut run.live.agents[i];
                 a.action = s.clone();
                 a.feed.push(s);
                 if a.feed.len() > 12 {
@@ -2388,68 +3301,94 @@ pub fn run(tasks: &[String], names: &[String], uses: &[String], edit: bool, minu
                 a.secs = t;
             }
             Ev::Think(i, s) => {
-                live.agents[i].think = s;
+                let a = &mut run.live.agents[i];
+                a.think = s;
+                a.tok_at = epoch_ms();
                 urgent = false;
             }
             Ev::Rate(i, r) => {
-                live.agents[i].tps = r;
+                run.live.agents[i].tps = r;
                 urgent = false;
             }
             Ev::Busy(i, s) => {
-                live.agents[i].action = s;
-                live.agents[i].secs = t;
+                run.live.agents[i].action = s;
+                run.live.agents[i].secs = t;
             }
             Ev::Round(i, r, used) => {
-                let a = &mut live.agents[i];
+                let a = &mut run.live.agents[i];
                 a.rounds = r;
                 a.tokens = used;
                 a.secs = t;
             }
-            Ev::Done(i, o) => {
-                progress(&format!("agent {} {}", i + 1, o.status));
-                let a = &mut live.agents[i];
-                a.status = o.status.clone();
-                a.action = String::new();
+            Ev::Ask(i, q) => {
+                run.entries[i].state = St::Asking;
+                let a = &mut run.live.agents[i];
+                a.status = "question".into();
+                a.action = "waiting for the lead's answer".into();
                 a.tps = 0.0;
-                // Compact finished agent state immediately: clear live thinking text, keep only
-                // the last 4 feed items, and cap the report shown/returned to Lead (full report
-                // stays on disk in agent-N.md).
-                a.think.clear();
-                if a.feed.len() > 4 {
-                    let drop_n = a.feed.len() - 4;
-                    a.feed.drain(..drop_n);
+                a.report = format!("QUESTION for the lead: {q}");
+                let text = format!("## {}. {} asks: {q}\nAnswer with agents_answer (agent {}, text = your answer). It waits for it, up to its time limit.", i + 1, a.name, i + 1);
+                let mut g = slot().0.lock().map_err(|_| POISONED)?;
+                g.news.push((i, false, text));
+                if let Some(h) = g.heard.get_mut(i) {
+                    *h = false;
                 }
-                a.rounds = o.rounds;
-                a.tokens = o.tokens;
-                a.secs = o.secs;
-                a.git = o.git.clone();
-                let compact_rep = head_tail(&o.report, 1600, 600);
-                a.report = compact_rep.clone();
-                done[i] = Some(Outcome { report: compact_rep, ..o });
+                g.roster = seats_of(run);
+                drop(g);
+                progress(&format!("agent {} asks a question", i + 1));
+            }
+            Ev::Answered(i) => {
+                run.entries[i].state = St::Running;
+                let a = &mut run.live.agents[i];
+                a.status = "working".into();
+                a.action = "got the lead's answer".into();
+                a.report.clear();
+                slot().0.lock().map_err(|_| POISONED)?.roster = seats_of(run);
+            }
+            Ev::Done(i, o) => {
+                let line = format!("agent {} {}", i + 1, o.status);
+                finish(run, i, o);
+                slot().0.lock().map_err(|_| POISONED)?.roster = seats_of(run);
+                progress(&line);
+                try_start = true;
             }
         }
         // reasoning updates come several times a second: write at most every 300 ms for those
         if urgent || last_write.elapsed() >= Duration::from_millis(300) {
-            live.write(done.iter().any(Option::is_none));
+            write_live(run, run.entries.iter().any(|e| e.state != St::Ended));
             last_write = Instant::now();
         }
-    }
+    };
+    write_live(run, false);
     let secs = t0.elapsed().as_secs();
-    let mut s = format!("{} agents on {model}, {} min {} s in total. Logs: {}\n", tasks.len(), secs / 60, secs % 60, dir.display());
-    let mut summary = String::from("| agent | status | rounds | context | time |\n|---|---|---|---|---|\n");
-    for (i, o) in done.iter().enumerate() {
-        let Some(o) = o else { continue };
-        let git_line = match &o.git {
-            Some(g) => format!("\nGit: `{}` on `{}` ({})\n", g.path, g.branch, if g.dirty == 0 { "clean".to_string() } else { format!("{} dirty", g.dirty) }),
-            None => String::new(),
-        };
-        s.push_str(&format!("\n## {}. {}: {} ({}, {} rounds, {}k tokens, {} s){git_line}\n{}\n", i + 1, live.agents[i].name, title(&tasks[i]), o.status, o.rounds, o.tokens / 1000, o.secs, o.report));
-        summary.push_str(&format!("| {} {} | {} | {} | {}k | {} s |\n", i + 1, title(&tasks[i]), o.status, o.rounds, o.tokens / 1000, o.secs));
+    let head = format!("{} agents on {}, {} min {} s in total. Logs: {}\n", run.entries.len(), run.model, secs / 60, secs % 60, run.dir.display());
+    let (mut fresh, mut full) = (head.clone(), head);
+    if last_brake.is_some() {
+        // the order the user asked for: helpers compact first (done above), then the lead digests their reports,
+        // and only then compacts its own chat, so it doesn't compact and refill the pool straight away
+        let note = format!("\nPool brake: the shared KV pool passed {POOL_PRESSURE_PCT}% during this run, so the helpers compacted first. Now: 1) digest these reports into the few facts and decisions you need, 2) then compact this chat (or move to a fresh chat seeded with that digest) before you start more helpers.\n");
+        fresh.push_str(&note);
+        full.push_str(&note);
     }
-    clear_kill_signals(&run_id);
+    let mut summary = String::from("| agent | status | rounds | context | time |\n|---|---|---|---|---|\n");
+    for (i, e) in run.entries.iter().enumerate() {
+        let Some(o) = &e.outcome else { continue };
+        let sec = section(i, &e.job.name, &e.job.task, o);
+        full.push('\n');
+        full.push_str(&sec);
+        fresh.push('\n');
+        if told.get(i).copied().unwrap_or(false) {
+            // an earlier agents_wait already gave this report: one line, not the text again
+            fresh.push_str(&format!("## {}. {}: {} ({}; you already have its report)\n", i + 1, e.job.name, title(&e.job.task), o.status));
+        } else {
+            fresh.push_str(&sec);
+        }
+        summary.push_str(&format!("| {} {} | {} | {} | {}k | {} s |\n", i + 1, title(&e.job.task), o.status, o.rounds, o.tokens / 1000, o.secs));
+    }
+    clear_kill_signals(&run.id);
     extras::shutdown();
-    let _ = std::fs::write(dir.join("summary.md"), format!("# Agents run, {} s\n\n{summary}", secs));
-    Ok(s)
+    let _ = std::fs::write(run.dir.join("summary.md"), format!("# Agents run, {} s\n\n{summary}", secs));
+    Ok((fresh, full))
 }
 
 #[cfg(test)]
@@ -2499,7 +3438,7 @@ mod tests {
     #[test]
     fn kill_signal_validates_run_and_slot() {
         assert!(write_kill_signal("../evil", 0).is_err());
-        assert!(write_kill_signal("20261212-193000", MAX_HELPERS).is_err());
+        assert!(write_kill_signal("20261212-193000", MAX_RUN_TASKS).is_err());
         assert!(is_run_name("20261212-193000"));
         assert!(!is_run_name("not-a-run"));
     }
@@ -2544,7 +3483,8 @@ mod tests {
             let lim = Limits::of(slots, pool);
             assert_eq!((lim.max, lim.pool, lim.slots), (max, pool, slots));
             assert_eq!(lim.check(max), Ok(()));
-            assert!(lim.check(max + 1).is_err() && lim.check(0).is_err());
+            // more than fit at once queue; none, or more than a run holds, is refused
+            assert!(lim.check(max + 1).is_ok() && lim.check(0).is_err() && lim.check(MAX_RUN_TASKS).is_ok() && lim.check(MAX_RUN_TASKS + 1).is_err());
             let (cap, _, _) = cap_for(max, pool);
             assert_eq!(cap / 1024, ctx_k, "{slots} slots / {pool}");
             // every helper fits next to the lead's reserve, and the live check agrees with a quiet lead
@@ -2568,8 +3508,8 @@ mod tests {
         assert_eq!(Limits::of(0, 65_536), Limits { max: 4, pool: 65_536, slots: 0, kv: None });
         assert_eq!(Limits::of(6, 0), Limits { max: 5, pool: POOL_CAP, slots: 6, kv: None });
         // the error for too many tasks names the limit (and the slots when they are known)
-        assert_eq!(FIXED.check(5), Err("give 1 to 4 tasks".to_string()));
-        assert_eq!(Limits::of(4, 131_072).check(4), Err("give 1 to 3 tasks: the loaded model has 4 slots and you use one".to_string()));
+        assert_eq!(FIXED.check(5), Ok(()));
+        assert_eq!(Limits::of(4, 131_072).check(0), Err("give 1 to 48 tasks (3 run at once, the rest queue)".to_string()));
         // a pool smaller than the lead's reserve refuses cleanly instead of underflowing
         assert_eq!(cap_for(1, 30_000).0, 0);
         assert!(cap_for_live(1, 0, 30_000).unwrap_err().contains("30k KV pool"));
@@ -2608,21 +3548,21 @@ mod tests {
             (j.get("description").and_then(Json::str).unwrap().to_string(), j.get("tasks").and_then(Json::str).unwrap().to_string())
         };
         // no live numbers: exactly the old words
-        assert_eq!(pair(FIXED), (old.to_string(), "1-4 self-contained tasks, each with everything its agent needs to know".to_string()));
+        assert_eq!(pair(FIXED), (old.to_string(), "self-contained tasks: 4 run at once, more wait in a queue, each with everything its agent needs to know".to_string()));
         // Qwen 4 Optimal: 4 slots -> 3 helpers; Mistral 5 Nano Optimal: 3 slots -> 2 helpers
         let (q, qt) = pair(Limits::of(4, 131_072));
         assert!(q.starts_with("Start up to 3 helper agents (the model has 4 slots and you use one) in the background"), "{q}");
         assert!(q.contains("(64k alone, less when several share the model: 3 get 29k each)"), "{q}");
-        assert_eq!(qt, "1-3 self-contained tasks, each with everything its agent needs to know");
+        assert_eq!(qt, "self-contained tasks: 3 run at once, more wait in a queue (when the user asks for all or the most helpers, give exactly 3 here in this one call, never fewer in batches), each with everything its agent needs to know");
         let (m, _) = pair(Limits::of(3, 65_536));
         assert!(m.starts_with("Start up to 2 helper agents (the model has 3 slots") && m.contains("(24k alone, less when several share the model: 2 get 12k each)"), "{m}");
         let (s, st) = pair(Limits::of(12, 524_288));
         assert!(s.starts_with("Start up to 11 helper agents (the model has 12 slots") && s.contains("11 get 42k each)"), "{s}");
-        assert!(st.starts_with("1-11 self-contained tasks"));
+        assert!(st.starts_with("self-contained tasks: 11 run at once, more wait in a queue"));
         // two slots: one helper; one slot: says so
         let (two, two_t) = pair(Limits::of(2, 131_072));
         assert!(two.starts_with("Start 1 helper agent (the model has 2 slots and you use one) in the background") && two.contains("own context (64k),"), "{two}");
-        assert!(two_t.starts_with("1 self-contained task,"));
+        assert!(two_t.starts_with("self-contained tasks: one runs at a time, more wait in a queue,"));
         let (one, _) = pair(Limits::of(1, 92_160));
         assert!(one.starts_with("Not usable now (the loaded model has one slot, so helper agents can't run beside this chat)."), "{one}");
         // a tools/list answer without the placeholders comes back untouched
@@ -2953,14 +3893,14 @@ mod tests {
             assert_eq!((lim.slots, lim.pool), (slots, 758_528));
             if max > 0 {
                 assert_eq!(lim.check(max), Ok(()));
-                assert!(lim.check(max + 1).is_err() && lim.check(0).is_err());
+                assert!(lim.check(max + 1).is_ok() && lim.check(0).is_err() && lim.check(MAX_RUN_TASKS + 1).is_err());
             }
         }
         // a Basalt that didn't say its slots: today's 4
         assert_eq!(Limits::basalt(0, kv(0, 0, true)).max, MAX_AGENTS);
         // what a call hears
-        assert_eq!(Limits::basalt(16, kv(758_528, 0, true)).check(16), Err("give 1 to 15 tasks: the loaded model has 16 slots and you use one".to_string()));
-        assert_eq!(Limits::basalt(8, kv(786_432, 0, false)).check(9), Err("give 1 to 8 tasks: the loaded model has 8 slots".to_string()));
+        assert_eq!(Limits::basalt(16, kv(758_528, 0, true)).check(16), Ok(()));
+        assert_eq!(Limits::basalt(8, kv(786_432, 0, false)).check(49), Err("give 1 to 48 tasks (8 run at once, the rest queue)".to_string()));
         assert_eq!(Limits::basalt(1, kv(0, 0, true)).check(1), Err(ONE_SLOT.to_string()));
         // lead and helpers on llama.cpp up to 16 slots too: 15 helpers, each fits next to the lead's reserve
         let l = Limits::of(16, 786_432);
@@ -2994,6 +3934,21 @@ mod tests {
             let (cap, trim, fin) = cap_for_basalt(n, &kv(758_528, 0, true));
             assert!(LEAD_RESERVE + n as u64 * cap <= 758_528 && cap % 1024 == 0 && trim < fin && fin < cap, "{n}: {cap}");
         }
+        // today's 20-slot start (1,476,864-token pool): 19 helpers compact past their 400k-target share (~21k),
+        // wrap up past ~47.9k, hard cap 73k; the space above the target is the soft net
+        let (cap, trim, fin) = cap_for_basalt(19, &kv(1_476_864, 0, true));
+        assert_eq!((cap / 1024, trim, fin), (73, 21_052, 47_902));
+        assert!(19 * trim + 262_144 <= 1_476_864, "helpers at their target plus a full 256k lead fit the pool");
+        // a crashed or restarting engine is retried; a timeout or a bad request is not
+        assert!(is_engine_hiccup("HTTP 502: {\"error\":{\"message\":\"Basalt didn't answer: An existing connection was forcibly closed\"}}"));
+        assert!(is_engine_hiccup("the engine crashed (0xE06D7363 C++ exception)") && is_engine_hiccup("RAM low (1493 MiB free < 3072 MiB guard): request stopped"));
+        assert!(!is_engine_hiccup("the model didn't answer within 900 s") && !is_engine_hiccup("the model server answered HTTP 400"));
+        // the pool-wide brake: 92% of today's ceiling is ~1.36M; an unknown ceiling never brakes
+        assert!(!pool_pressed(440_000, 1_476_864) && pool_pressed(450_000, 1_476_864) && !pool_pressed(9_999_999, 0));
+        // a small pool brakes at 92% of its ceiling, before the 450k cap
+        assert!(!pool_pressed(380_000, 420_000) && pool_pressed(390_000, 420_000));
+        // few helpers: the target is above the hard cap, so the thresholds are the cap's, as before
+        assert_eq!(cap_for_basalt(3, &kv(1_476_864, 0, true)), (131_072, 104_857, 114_688));
         // a full pool: the live check refuses cleanly (Basalt's words), the idle number is 0
         let full = Limits::basalt(16, kv(758_528, 740_000, true));
         assert_eq!(cap_for_basalt(15, &full.kv.unwrap()).0, 0);
@@ -3016,17 +3971,20 @@ mod tests {
         // 16 slots, the lead on Basalt: 15 helpers
         let (d, t) = pair(Limits::basalt(16, kv(758_528, 0, true)));
         assert!(d.starts_with("Start up to 15 helper agents (the model has 16 slots and you use one) in the background"), "{d}");
-        assert!(d.contains("(128k alone, less when several share the model: 15 get 46k each)"), "{d}");
-        assert_eq!(t, "1-15 self-contained tasks, each");
+        assert!(d.contains("(capped at 128k; on Basalt a helper compacts its older rounds once past its share of the 400k helper budget: 15 get up to 46k each, compacting past ~26k)"), "{d}");
+        assert_eq!(t, "self-contained tasks: 15 run at once, more wait in a queue (when the user asks for all or the most helpers, give exactly 15 here in this one call, never fewer in batches), each");
         // 8 slots, the lead elsewhere: all 8, and no "you use one"
         let (d, t) = pair(Limits::basalt(8, kv(786_432, 0, false)));
         assert!(d.starts_with("Start up to 8 helper agents (the model has 8 slots) in the background"), "{d}");
-        assert!(d.contains("(128k alone, less when several share the model: 8 get 96k each)"), "{d}");
-        assert_eq!(t, "1-8 self-contained tasks, each");
+        assert!(d.contains("8 get up to 96k each, compacting past ~50k)"), "{d}");
+        // today's setup: 5 slots with the lead on one, a 1.28M pool: the 4 helpers get the full 128k and compact past 100k
+        let (d, _) = pair(Limits::basalt(5, kv(1_280_000, 0, true)));
+        assert!(d.contains("(capped at 128k; on Basalt a helper compacts its older rounds once past its share of the 400k helper budget: 4 get up to 128k each, compacting past ~100k)"), "{d}");
+        assert_eq!(t, "self-contained tasks: 8 run at once, more wait in a queue (when the user asks for all or the most helpers, give exactly 8 here in this one call, never fewer in batches), each");
         // one slot and no lead on it: one helper
         let (d, t) = pair(Limits::basalt(1, kv(0, 0, false)));
         assert!(d.starts_with("Start 1 helper agent (the model has 1 slot) in the background"), "{d}");
-        assert!(t.starts_with("1 self-contained task,"), "{t}");
+        assert!(t.starts_with("self-contained tasks: one runs at a time, more wait in a queue,"), "{t}");
         // llama.cpp: the old words
         let (d, _) = pair(Limits::of(4, 131_072));
         assert!(d.starts_with("Start up to 3 helper agents (the model has 4 slots and you use one) in the background"), "{d}");
@@ -3168,9 +4126,465 @@ mod tests {
     }
 
     #[test]
+    fn queued_tasks_start_as_slots_free_and_caps_follow_the_concurrency() {
+        use St::*;
+        // 10 tasks, 4 slots: the first 4 start; when one ends, the next in line does
+        let mut st = vec![Queued; 10];
+        assert_eq!(to_start(&st, 4), [0, 1, 2, 3]);
+        for k in 0..4 {
+            st[k] = Running;
+        }
+        assert!(to_start(&st, 4).is_empty());
+        st[1] = Ended;
+        assert_eq!(to_start(&st, 4), [4]);
+        // a helper waiting for the lead's answer keeps its slot
+        st[4] = Asking;
+        assert!(to_start(&st, 4).is_empty());
+        st[0] = Ended;
+        st[2] = Ended;
+        assert_eq!(to_start(&st, 4), [5, 6]);
+        // one slot, no slot, nothing queued
+        assert_eq!(to_start(&[Queued, Queued], 1), [0]);
+        assert!(to_start(&[Queued], 0).is_empty() && to_start(&[Ended, Running], 4).is_empty());
+        // llama.cpp, 131,072 pool: 4 starting together get the 22k of four, whatever waits behind them
+        let lim = Limits::of(5, 131_072);
+        assert_eq!(next_cap(&lim, None, 0, 0, 0, 4), cap_for_live(4, 0, 131_072));
+        assert_eq!(next_cap(&lim, None, 0, 0, 0, 4).unwrap().0, 22_528);
+        // one that starts when a helper ends takes what the three still running leave: the same share
+        assert_eq!(next_cap(&lim, None, 0, 3, 3 * 22_528, 1).unwrap().0, 22_528);
+        // one started alone holds 64k: three more beside it share the rest, and with no room left they wait
+        assert_eq!(next_cap(&lim, None, 0, 1, 65_536, 3).unwrap().0, 8_192);
+        let full = next_cap(&lim, None, 60_000, 1, 65_536, 1).unwrap_err();
+        assert!(full.contains("too full") && full.contains("running helpers hold 64k"), "{full}");
+        // Basalt: sized for the helpers at once (running + starting), from the pool as it is now
+        let b = Limits::basalt(5, kv(1_280_000, 0, true));
+        assert_eq!(next_cap(&b, None, 0, 0, 0, 4), Ok(cap_for_basalt(4, &kv(1_280_000, 0, true))));
+        assert_eq!(next_cap(&b, None, 0, 3, 3 * 131_072, 1), Ok(cap_for_basalt(4, &kv(1_280_000, 0, true))));
+        assert_eq!(next_cap(&b, None, 0, 0, 0, 4).unwrap(), (131_072, 100_000, 115_536));
+        let now = kv(1_280_000, 1_270_000, true);
+        assert!(next_cap(&b, Some(now), 0, 3, 0, 1).is_err(), "a pool that is full now refuses");
+    }
+
+    #[test]
+    fn agents_are_picked_by_number_name_or_all() {
+        let names: Vec<String> = ["Art", "Levels", "Core", "Core Tests"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(pick("all", &names), [0, 1, 2, 3]);
+        assert_eq!(pick("2", &names), [1]);
+        assert_eq!(pick("#3", &names), [2]);
+        assert!(pick("0", &names).is_empty() && pick("5", &names).is_empty() && pick("", &names).is_empty());
+        // a whole name wins over a part of one; a part matches every name that has it
+        assert_eq!(pick("core", &names), [2]);
+        assert_eq!(pick("lev", &names), [1]);
+        assert_eq!(pick("tests", &names), [3]);
+        assert!(pick("nobody", &names).is_empty());
+        // an answer goes to the one named, or to the only one waiting
+        assert_eq!(answer_to("", &names, &[2]), Ok(vec![2]));
+        assert_eq!(answer_to("Core", &names, &[1, 2]), Ok(vec![2]));
+        assert_eq!(answer_to("2", &names, &[1, 2]), Ok(vec![1]));
+        let e = answer_to("", &names, &[1, 2]).unwrap_err();
+        assert!(e.contains("2 (Levels), 3 (Core)"), "{e}");
+        assert!(answer_to("Art", &names, &[1]).is_err(), "Art isn't waiting");
+        assert!(answer_to("1", &names, &[]).unwrap_err().contains("agents_continue"));
+    }
+
+    #[test]
+    fn a_helper_waits_for_the_leads_answer_until_its_deadline_or_a_kill() {
+        // the last boxes, which no other test uses
+        let (a, b, c) = (MAX_RUN_TASKS - 1, MAX_RUN_TASKS - 2, MAX_RUN_TASKS - 3);
+        let t = Instant::now();
+        let h = std::thread::spawn(move || await_answer("", a, Instant::now() + Duration::from_secs(20)));
+        // the answer may come before or after the helper starts waiting: wait until it does
+        let until = Instant::now() + Duration::from_secs(5);
+        while !mail().0.lock().unwrap()[a].waiting && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        mail().0.lock().unwrap()[a].answer = Some("use TypeScript".into());
+        mail().1.notify_all();
+        assert_eq!(h.join().unwrap().as_deref(), Some("use TypeScript"));
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert!(!mail().0.lock().unwrap()[a].waiting);
+        // no answer by the deadline: None, as before agents_answer existed
+        let t = Instant::now();
+        assert_eq!(await_answer("", b, Instant::now() + Duration::from_millis(150)), None);
+        assert!(t.elapsed() >= Duration::from_millis(150) && t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        // killed while it waits: it stops waiting within its one-second look
+        let h = std::thread::spawn(move || await_answer("", c, Instant::now() + Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(100));
+        kill_flags()[c].store(true, std::sync::atomic::Ordering::SeqCst);
+        mail().1.notify_all();
+        let t = Instant::now();
+        assert_eq!(h.join().unwrap(), None);
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        kill_flags()[c].store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn the_project_folder_comes_from_the_root_argument_a_task_line_or_the_clients_root() {
+        let dir = std::env::temp_dir().join(format!("kit-root-{}", std::process::id()));
+        let sub = dir.join("my proj");
+        std::fs::create_dir_all(&sub).unwrap();
+        let fwd = dir.to_string_lossy().replace('\\', "/");
+        // a line of the task: any case, colon or not, markdown around it, forward or back slashes, trailing words
+        for task in [
+            format!("PROJECT ROOT: {fwd}\nDo the thing."),
+            format!("Do the thing.\nproject root {}\nmore", dir.display()),
+            format!("**PROJECT ROOT:** `{fwd}`"),
+            format!("- Project Root = {fwd} (all paths are relative to it)"),
+            format!("PROJECT ROOT is {fwd}."),
+        ] {
+            assert_eq!(root_from_task(&task).as_deref(), Some(dir.as_path()), "{task}");
+        }
+        assert_eq!(root_from_task(&format!("PROJECT ROOT: {fwd}/my proj")).as_deref(), Some(sub.as_path()), "a name with a space");
+        // not a line of its own, a relative path, a folder that isn't there: no root
+        for task in [format!("The PROJECT ROOT: {fwd}"), "PROJECT ROOT: src/game".to_string(), "PROJECT ROOT: C:/no/such/folder/anywhere".to_string(), "PROJECT ROOT".to_string(), "é".to_string()] {
+            assert_eq!(root_from_task(&task), None, "{task}");
+        }
+        assert_eq!(abs_dir(&fwd).as_deref(), Some(dir.as_path()));
+        assert_eq!(abs_dir("src"), None);
+        // what the helper is told, and nothing without a root
+        assert!(root_note(Some(&dir)).contains(&dir.display().to_string()) && root_note(Some(&dir)).contains("run starts there"));
+        assert_eq!(root_note(None), "");
+        // a client's file:// root
+        assert_eq!(file_uri_path("file:///C:/Users/me/My%20Proj").as_deref(), Some("C:/Users/me/My Proj"));
+        assert_eq!(file_uri_path("file://localhost/C:/x").as_deref(), Some("C:/x"));
+        assert_eq!(file_uri_path("https://example.com/x"), None);
+        assert_eq!(file_uri_path("file:///C:/a%2").as_deref(), Some("C:/a%2"), "a broken escape stays as written");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_helper_with_a_project_folder_reads_writes_and_runs_there() {
+        let dir = std::env::temp_dir().join(format!("kit-rootrun-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let mut st = State { run: true, web: None, read_cap: crate::files::READ_CAP, root: Some(dir.clone()), lead: false };
+        let args = |s: &str| json::parse(s).unwrap();
+        crate::call("write", &args(r#"{"path":"src/a.txt","text":"hello root"}"#), &mut st).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("src").join("a.txt")).unwrap(), "hello root");
+        assert!(crate::call("read", &args(r#"{"path":"src\\a.txt"}"#), &mut st).unwrap().contains("hello root"));
+        assert!(crate::call("find", &args(r#"{"text":"hello","folder":"."}"#), &mut st).unwrap().contains("a.txt"));
+        // run starts in the root; a relative folder is under it; an absolute path is left alone
+        let out = crate::call("run", &args(r#"{"command":"(Get-Location).Path"}"#), &mut st).unwrap();
+        assert!(out.to_lowercase().contains(&dir.canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_lowercase()), "{out}");
+        let out = crate::call("run", &args(r#"{"command":"Get-Content a.txt","folder":"src"}"#), &mut st).unwrap();
+        assert!(out.contains("hello root"), "{out}");
+        let abs = format!("{}/src/a.txt", dir.to_string_lossy().replace('\\', "/"));
+        assert!(crate::call("read", &args(&format!(r#"{{"path":"{abs}"}}"#)), &mut st).unwrap().contains("hello root"));
+        // a helper's run never answers with a job, however long its limit
+        assert!(crate::call("run", &args(r#"{"command":"'x'","seconds":600}"#), &mut st).unwrap().starts_with("exit code 0"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_helper_can_be_continued_and_is_told_why_it_stopped() {
+        use St::*;
+        let seat = |name: &str, state, hist, left| Seat { name: name.to_string(), state, hist, left };
+        let seats = [seat("Art", Ended, true, false), seat("Levels", Ended, true, true), seat("Core", Running, true, false), seat("Docs", Ended, false, true), seat("Late", Queued, false, false)];
+        // by number or name: any helper that ended and has a history (a finished one gets a follow-up)
+        assert_eq!(to_continue("2", &seats), Ok(vec![1]));
+        assert_eq!(to_continue("art", &seats), Ok(vec![0]));
+        // all = those that ended without finishing
+        assert_eq!(to_continue("all", &seats), Ok(vec![1]));
+        // still working, never started, queued, unknown: an error that says who can be
+        for t in ["Core", "Docs", "5", "nobody"] {
+            let e = to_continue(t, &seats).unwrap_err();
+            assert!(e.contains("Can be continued: 1 (Art), 2 (Levels)"), "{e}");
+        }
+        assert!(to_continue("1", &[seat("A", Running, false, false)]).unwrap_err().contains("Can be continued: none"));
+        // the first thing it reads
+        let n = resume_note(TIMED_OUT, 8, "");
+        assert!(n.contains("(timed out)") && n.contains("8 more minutes") && n.contains("where you left off") && !n.contains("The lead says"), "{n}");
+        let n = resume_note("killed", 4, " use the v2 API ");
+        assert!(n.contains("(killed)") && n.ends_with("The lead says: use the v2 API"), "{n}");
+        let n = resume_note("done", 4, "also check the tests");
+        assert!(n.starts_with("You reported above.") && n.ends_with("The lead says: also check the tests"), "{n}");
+        // the state the lead's tools see: a timed-out helper with history is left and resumable, a done one isn't left
+        let o = |status: &str| Some(Outcome { report: String::new(), status: status.into(), rounds: 3, tokens: 9, secs: 1, git: None, history: Vec::new() });
+        let job = Job { task: "t".into(), name: "N".into(), uses: Vec::new(), edit: false, minutes: 4, effort: "low", root: None };
+        let entry = |status: &str, hist: bool| Entry { job: job.clone(), state: Ended, cap: 0, outcome: o(status), history: if hist { vec![msg("user", "t")] } else { Vec::new() }, resume: None };
+        let run = Run {
+            id: "20261219-120000".into(),
+            dir: PathBuf::new(),
+            model: "m".into(),
+            port: 1,
+            lim: FIXED,
+            live: Live { run: String::new(), model: String::new(), effort: String::new(), logs: String::new(), started: 0, ctx_cap: 0, agents: Vec::new() },
+            entries: vec![entry(TIMED_OUT, true), entry("done", true), entry("failed: x", false)],
+        };
+        let s = seats_of(&run);
+        assert_eq!((s[0].hist, s[0].left), (true, true));
+        assert_eq!((s[1].hist, s[1].left), (true, false));
+        assert_eq!((s[2].hist, s[2].left), (false, true));
+        assert_eq!(to_continue("all", &s), Ok(vec![0]));
+    }
+
+    #[test]
+    fn the_status_line_tells_a_stuck_helper_from_a_working_one() {
+        let a = |s: &str| json::parse(s).unwrap();
+        let now = 1_800_000_100_000u64;
+        let w = status_line(1, &a(r#"{"name":"Coder","status":"working","action":"run npm test","rounds":7,"tokens":42000,"cap":131072,"tokAt":1800000097000}"#), now);
+        assert_eq!(w, "- 2 Coder: working, 7 rounds, ctx 41k/128k, last token 3 s ago, now: run npm test");
+        let stuck = status_line(0, &a(r#"{"name":"A","status":"working","action":"thinking","rounds":2,"tokens":9000,"cap":22528,"tokAt":1800000000000}"#), now);
+        assert!(stuck.contains("last token 100 s ago"), "{stuck}");
+        let pre = status_line(0, &a(r#"{"name":"A","status":"working","action":"starting","rounds":0,"tokens":0,"cap":22528,"tokAt":0}"#), now);
+        assert!(pre.contains("no token yet (reading its prompt)"), "{pre}");
+        assert_eq!(status_line(4, &a(r#"{"name":"Tests","status":"queued","action":"","rounds":0,"tokens":0,"cap":0,"tokAt":0}"#), now), "- 5 Tests: queued");
+        let q = status_line(2, &a(r#"{"name":"Core","status":"question","rounds":3,"tokens":5000,"cap":22528,"report":"QUESTION for the lead: which port?"}"#), now);
+        assert!(q.starts_with("- 3 Core: question (waiting for agents_answer), 3 rounds") && q.ends_with("QUESTION for the lead: which port?"), "{q}");
+        let t = status_line(0, &a(r#"{"name":"A","status":"timed out","rounds":9,"tokens":20480,"cap":22528,"secs":240,"git":{"path":"C:\\p","branch":"main","dirty":2}}"#), now);
+        assert_eq!(t, "- 1 A: timed out (9 rounds, ctx 20k/22k, 240 s) [git: main · 2 dirty @ C:\\p]");
+    }
+
+    #[test]
+    fn a_tasks_file_is_sections_with_front_lines_and_a_string_splits_on_dashes() {
+        let text = "\u{feff}# Build the game\r\nroot: C:/Users/me/proj\r\nminutes: 20\r\n- effort: high\r\nuse: godot, images\r\nedit: true\r\nnote: anything else is skipped\r\n\r\n## Art\r\nDraw the \"hero\" at C:\\Users\\me\\proj\\art.\r\n\r\n### Details\r\n- 16x16\r\n```md\r\n## not a task\r\n```\r\n## Core Loop \r\nWrite src/main.gd.\r\n";
+        let b = parse_tasks_file(text).unwrap();
+        assert_eq!(b.names, ["Art", "Core Loop"]);
+        assert_eq!(b.tasks[0], "Draw the \"hero\" at C:\\Users\\me\\proj\\art.\n\n### Details\n- 16x16\n```md\n## not a task\n```");
+        assert_eq!(b.tasks[1], "Write src/main.gd.");
+        assert_eq!((b.root.as_deref(), b.minutes, b.effort.as_deref(), b.edit), (Some("C:/Users/me/proj"), Some(20), Some("high"), true));
+        assert_eq!(b.uses, ["godot", "images"]);
+        // no front lines: only the tasks
+        let b = parse_tasks_file("## A\none\n## B\ntwo\n").unwrap();
+        assert_eq!(b, Brief { tasks: vec!["one".into(), "two".into()], names: vec!["A".into(), "B".into()], ..Default::default() });
+        // an empty section (in the middle or at the end), no section, a bad number: errors that say what to do
+        assert!(parse_tasks_file("## A\n\n## B\ntwo").unwrap_err().contains("\"## A\" of the tasks file is empty"));
+        assert!(parse_tasks_file("## A\none\n## B\n  \n").unwrap_err().contains("\"## B\""));
+        assert!(parse_tasks_file("just a brief\nwith lines").unwrap_err().contains("## Name"));
+        assert!(parse_tasks_file("").is_err());
+        assert!(parse_tasks_file("minutes: soon\n## A\nx").unwrap_err().contains("isn't a number"));
+        // tasks as one string
+        assert_eq!(split_tasks("one\nmore\n---\ntwo\r\n---\r\n\r\n--- \nthree --- not a split\n"), ["one\nmore", "two", "three --- not a split"]);
+        assert_eq!(split_tasks("only one"), ["only one"]);
+        assert!(split_tasks(" \n---\n").is_empty());
+    }
+
+    /// What the stand-in model server answers one chat request with.
+    enum Say {
+        Text(&'static str),
+        /// a tool call: name, arguments
+        Call(&'static str, &'static str),
+        /// nothing for this many ms, then the connection closes (a long prompt being read)
+        Silent(u64),
+    }
+
+    /// A model server for one helper: each chat request gets the next scripted answer as a stream. Returns its port
+    /// and the request bodies it got.
+    fn fake_model(script: Vec<Say>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            for say in script {
+                let Ok((mut c, _)) = l.accept() else { return };
+                // the whole request: the headers, then Content-Length bytes
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                let body = loop {
+                    let n = c.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break String::new();
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(h) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..h]).to_ascii_lowercase();
+                        let len: usize = head.split("content-length:").nth(1).and_then(|r| r.lines().next()).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                        if buf.len() >= h + 4 + len {
+                            break String::from_utf8_lossy(&buf[h + 4..]).into_owned();
+                        }
+                    }
+                };
+                seen2.lock().unwrap().push(body);
+                let delta = match say {
+                    Say::Text(t) => format!("{{\"content\":{}}}", json::quote(t)),
+                    Say::Call(n, a) => format!("{{\"tool_calls\":[{{\"index\":0,\"id\":\"c1\",\"function\":{{\"name\":{},\"arguments\":{}}}}}]}}", json::quote(n), json::quote(a)),
+                    Say::Silent(ms) => {
+                        std::thread::sleep(Duration::from_millis(ms));
+                        continue;
+                    }
+                };
+                let _ = c.write_all(format!("HTTP/1.0 200 OK\r\n\r\ndata: {{\"choices\":[{{\"delta\":{delta}}}]}}\n\ndata: [DONE]\n\n").as_bytes());
+            }
+        });
+        (port, seen)
+    }
+
+    /// Helper `i` on its own thread against the stand-in server, as the run starts it.
+    fn helper(i: usize, port: u16, deadline: Instant, resume: Option<(Vec<Msg>, String)>) -> mpsc::Receiver<Ev> {
+        let (tx, rx) = mpsc::channel();
+        let job = Job { task: "Do the thing".into(), name: "T".into(), uses: Vec::new(), edit: false, minutes: 4, effort: "low", root: None };
+        let extra = Extras { defs: Vec::new(), servers: Vec::new(), skill_text: String::new(), names: Vec::new() };
+        let log = std::env::temp_dir().join(format!("kit-helper-{}-{i}.md", std::process::id()));
+        std::thread::spawn(move || {
+            agent(i, String::new(), job, extra, port, "m".into(), deadline, (22_528, 18_000, 19_700), log.clone(), resume, tx);
+            let _ = std::fs::remove_file(log);
+        });
+        rx
+    }
+
+    /// The helper's events up to its end, as short words, and its outcome.
+    fn outcome(rx: &mpsc::Receiver<Ev>) -> (Vec<&'static str>, Outcome) {
+        let mut seen = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(20)).expect("the helper ends") {
+                Ev::Done(_, o) => return (seen, o),
+                Ev::Ask(..) => seen.push("ask"),
+                Ev::Answered(_) => seen.push("answered"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_helper_that_asks_waits_for_the_answer_and_carries_on() {
+        let i = MAX_RUN_TASKS - 5;
+        let (port, bodies) = fake_model(vec![Say::Call("ask_lead", r#"{"question":"which color?"}"#), Say::Text("It is blue.")]);
+        let rx = helper(i, port, Instant::now() + Duration::from_secs(60), None);
+        // the question reaches the run, and the helper waits (holding no request) until it is answered
+        let q = loop {
+            if let Ev::Ask(k, q) = rx.recv_timeout(Duration::from_secs(20)).expect("the helper asks") {
+                assert_eq!(k, i);
+                break q;
+            }
+        };
+        assert_eq!(q, "which color?");
+        let until = Instant::now() + Duration::from_secs(5);
+        while !mail().0.lock().unwrap()[i].waiting && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(bodies.lock().unwrap().len(), 1, "no second request before the answer");
+        mail().0.lock().unwrap()[i].answer = Some("blue".into());
+        mail().1.notify_all();
+        let (events, o) = outcome(&rx);
+        assert_eq!(events, ["answered"]);
+        assert_eq!((o.status.as_str(), o.report.as_str(), o.rounds), ("done", "It is blue.", 2));
+        // the answer came back as the ask_lead call's result
+        let second = bodies.lock().unwrap()[1].clone();
+        assert!(second.contains("The lead answers: blue") && second.contains("\"tool_call_id\":\"c1\""), "{second}");
+        // system, task, the call, its answer, the report: a history that can be sent again
+        assert_eq!(o.history.len(), 5);
+        assert!(json::parse(&render(&o.history)).is_ok());
+    }
+
+    #[test]
+    fn a_helper_at_its_time_limit_reports_times_out_and_resumes_from_its_history() {
+        let i = MAX_RUN_TASKS - 6;
+        let (port, bodies) = fake_model(vec![Say::Text("Half done: wrote a.txt.")]);
+        // its minutes are up as it starts: it is asked for a report, and ends as timed out
+        let (_, o) = outcome(&helper(i, port, Instant::now(), None));
+        assert_eq!(o.status, TIMED_OUT);
+        assert!(o.report.starts_with("Half done: wrote a.txt.") && o.report.contains(&format!("agents_continue with agent {} resumes it", i + 1)), "{}", o.report);
+        assert!(bodies.lock().unwrap()[0].contains("Stop using tools now"));
+        // the saved history is the conversation before the report was asked for
+        assert_eq!(o.history.len(), 2);
+        assert!(!render(&o.history).contains("Stop using tools now"));
+        // continued: the same conversation plus the note, no task sent again by the lead
+        let (port, bodies) = fake_model(vec![Say::Text("All done.")]);
+        let (_, o2) = outcome(&helper(i, port, Instant::now() + Duration::from_secs(60), Some((o.history, resume_note(TIMED_OUT, 5, "")))));
+        assert_eq!((o2.status.as_str(), o2.report.as_str()), ("done", "All done."));
+        let sent = bodies.lock().unwrap()[0].clone();
+        assert!(sent.contains("Do the thing") && sent.contains("resumed now with 5 more minutes") && sent.contains("\"tools\":["), "{sent}");
+        assert_eq!(o2.history.len(), 4);
+    }
+
+    #[test]
+    fn a_run_queues_past_its_slots_hands_out_reports_once_and_reopens_to_continue() {
+        let _run = crate::RUN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // a model with two helper slots that answers every request "ok N"; five tasks
+        let (port, bodies) = fake_model(vec![Say::Text("ok a"), Say::Text("ok b"), Say::Text("ok c"), Say::Text("ok d"), Say::Text("ok e"), Say::Text("more done")]);
+        let lim = Limits { max: 2, pool: 131_072, slots: 3, kv: None };
+        let job = |k: usize| Add::New(Job { task: format!("Task number {k}"), name: format!("H{k}"), uses: Vec::new(), edit: false, minutes: 4, effort: "low", root: None });
+        {
+            let mut g = slot().0.lock().unwrap();
+            *g = Slot { status: "starting".into(), pending: (1..=3).map(job).collect(), ..Default::default() };
+            launch(&mut g, new_run("m".into(), port, lim, "low")).unwrap();
+        }
+        // two more while it runs: they join the queue of the same run
+        {
+            let mut g = slot().0.lock().unwrap();
+            assert!(g.active && !g.closing);
+            g.pending.extend((4..=5).map(job));
+            let _ = g.wake.as_ref().unwrap().send(Ev::Wake);
+        }
+        // agents_wait: reports as they come, then the final one; every report's text exactly once
+        let mut all = String::new();
+        let last = loop {
+            let t = wait(20, &mut |_| {}).unwrap();
+            if t.contains(" agents on m, ") {
+                break t;
+            }
+            assert!(t.contains("Don't poll"), "{t}");
+            all.push_str(&t);
+        };
+        assert!(last.starts_with("5 agents on m, "), "{last}");
+        all.push_str(&last);
+        for k in 1..=5 {
+            let head = format!("## {k}. H{k}: Task number {k} (done, 1 rounds");
+            assert_eq!(all.matches(&head).count(), 1, "report {k} once in:\n{all}");
+        }
+        assert_eq!(all.matches("\nok ").count(), 5, "{all}");
+        assert_eq!(bodies.lock().unwrap().len(), 5);
+        // the run is over and kept: live.js says so, every helper has a history, the full reports can be read again
+        let live = std::fs::read_to_string(live_path()).unwrap();
+        assert!(live.contains("\"active\":false") && live.contains("\"collected\":true") && live.matches("\"status\":\"done\"").count() == 5 && !live.contains("\"status\":\"queued\""), "{live}");
+        assert_eq!(status(true).unwrap().matches("\nok ").count(), 5);
+        assert!(live.contains("\"told\":") && live.contains("\"cap\":45056") && live.contains("\"tokAt\":"), "{live}");
+        assert!(wait(5, &mut |_| {}).is_err(), "nothing running, nothing to collect");
+        // agents_continue on the finished run: it opens again for that one helper, which reads on from its history
+        {
+            let mut g = slot().0.lock().unwrap();
+            assert!(!g.active && g.roster.iter().all(|s| s.state == St::Ended && s.hist && !s.left) && g.told.iter().all(|t| *t));
+            assert_eq!(to_continue("H2", &g.roster), Ok(vec![1]));
+            let run = *g.prev.take().unwrap();
+            g.pending = vec![Add::Resume { idx: 1, minutes: Some(6), text: "one more thing".into() }];
+            launch(&mut g, run).unwrap();
+        }
+        let mut all = String::new();
+        loop {
+            let t = wait(20, &mut |_| {}).unwrap();
+            all.push_str(&t);
+            if t.contains(" agents on m, ") {
+                break;
+            }
+        }
+        assert_eq!(all.matches("## 2. H2: Task number 2 (done, 1 rounds").count(), 1, "{all}");
+        assert_eq!(all.matches("\nmore done").count(), 1, "{all}");
+        assert_eq!(all.matches("you already have its report").count(), if all.contains("## 2. H2: Task number 2 (done; you already") { 5 } else { 4 }, "{all}");
+        let sent = bodies.lock().unwrap()[5].clone();
+        assert!(sent.contains("Task number 2") && sent.contains("ok ") && sent.contains("follow-up (6 minutes). The lead says: one more thing"), "{sent}");
+        *slot().0.lock().unwrap() = Slot::default();
+    }
+
+    #[test]
+    fn a_kill_stops_a_helper_that_has_no_token_yet() {
+        let i = MAX_RUN_TASKS - 7;
+        let (port, _bodies) = fake_model(vec![Say::Silent(6000)]);
+        let rx = helper(i, port, Instant::now() + Duration::from_secs(60), None);
+        std::thread::sleep(Duration::from_millis(400));
+        let t = Instant::now();
+        kill_flags()[i].store(true, std::sync::atomic::Ordering::SeqCst);
+        let (_, o) = outcome(&rx);
+        kill_flags()[i].store(false, std::sync::atomic::Ordering::SeqCst);
+        // the server would have stayed silent for 6 s: the helper is gone at the stream's next look
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert_eq!(o.status, "killed");
+        assert_eq!(o.history.len(), 2, "its history is kept for agents_continue");
+    }
+
+    #[test]
+    fn the_last_basalt_pool_is_remembered_per_slot_count() {
+        assert_eq!(parse_ceiling("5 1280000", 5), Some(1_280_000));
+        assert_eq!(parse_ceiling("5 1280000\n", 5), Some(1_280_000));
+        assert_eq!(parse_ceiling("16 758528", 5), None, "another start had other slots");
+        assert_eq!(parse_ceiling("", 5), None);
+        assert_eq!(parse_ceiling("garbage here", 5), None);
+    }
+
+    #[test]
     fn every_fixed_size_table_follows_max_helpers() {
-        assert_eq!(kill_flags().len(), MAX_HELPERS);
-        assert!(write_kill_signal("20261212-193000", MAX_HELPERS).is_err());
+        // the per-task tables follow the most tasks a run holds (queued and finished ones included)
+        assert_eq!(kill_flags().len(), MAX_RUN_TASKS);
+        assert!(MAX_RUN_TASKS >= MAX_HELPERS);
+        assert!(write_kill_signal("20261212-193000", MAX_RUN_TASKS).is_err());
         assert!(LOG_SLOTS >= MAX_HELPERS + 1);
         // a 16-slot server: the lead on slot 15 holds 200k, a helper on slot 14 decodes; every id counts
         let log = "\

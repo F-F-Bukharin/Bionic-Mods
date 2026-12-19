@@ -84,6 +84,9 @@
 #kit-agents-panel .s-done { background: rgba(34,197,94,.15); color: #4ade80; }
 #kit-agents-panel .s-wrap { background: rgba(96,165,250,.15); color: #93c5fd; }
 #kit-agents-panel .s-ask { background: rgba(167,139,250,.15); color: #c4b5fd; }
+#kit-agents-panel .s-queue { background: #262626; color: #a1a1aa; }
+#kit-agents-panel .kit-autopost { margin-left: 5px; background: none; border: 1px solid #3a3a3a; color: #a1a1aa; border-radius: 7px; font-size: 12px; padding: 2px 9px; cursor: pointer; }
+#kit-agents-panel .kit-autopost.on { color: #86efac; border-color: rgba(74,222,128,.35); }
 #kit-agents-panel .kit-bar.b-ask div { background: #a78bfa; }
 #kit-agents-panel .s-fail { background: rgba(239,68,68,.15); color: #f87171; }
 #kit-agents-panel .s-kill { background: rgba(244,63,94,.16); color: #fda4af; }
@@ -145,8 +148,10 @@
     return compCache = composerNow();
   };
   const clock = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-  const kind = st => /^done/.test(st) ? 'done' : /^killed/i.test(st) ? 'kill' : /^failed/.test(st) ? 'fail' : /^(wrapped|stopped)/.test(st) ? 'wrap' : /^question/.test(st) ? 'ask' : 'work';
-  const label = { work: 'Working', done: 'Done', wrap: 'Stopped', fail: 'Failed', kill: 'Killed', ask: 'Question', idle: 'Idle', unloaded: 'Not loaded' };
+  const kind = st => /^done/.test(st) ? 'done' : /^killed/i.test(st) ? 'kill' : /^failed/.test(st) ? 'fail' : /^(wrapped|stopped|timed out)/.test(st) ? 'wrap' : /^question/.test(st) ? 'ask' : /^queued/.test(st) ? 'queue' : 'work';
+  // a card that isn't over: working, waiting in the run's queue, or waiting for the lead's answer (agents_answer)
+  const pendingCard = a => { const k = kind(a.status); return k === 'work' || k === 'queue' || k === 'ask'; };
+  const label = { work: 'Working', done: 'Done', wrap: 'Stopped', fail: 'Failed', kill: 'Killed', ask: 'Question', queue: 'Queued', idle: 'Idle', unloaded: 'Not loaded' };
   const LOGO = 'data:image/png;base64,__LOGO__';
   // kit's most helpers at once (agents.rs MAX_HELPERS): a 20-slot model is the lead + 19 helpers
   const MAX_HELPERS = 19;
@@ -175,6 +180,10 @@
   // kit refreshes "updated" every 5 s while a run is active; 20 s of silence means its kit is gone
   // (Bionic closed or kit crashed mid-run) and the run will never finish
   const stale = () => !!(data && data.active && Date.now() - (data.updated || 0) > 20000);
+  // Spin speed from tok/s: 6/sqrt(rate) s per turn, 0.2-3 s (16 tok/s = 1.5 s, 100 = 0.6 s, 700 = 0.23 s).
+  let lastRate = 0;
+  const spinDur = tps => (tps > 0.5 ? Math.min(3, Math.max(0.2, 6 / Math.sqrt(tps))) : 1.6).toFixed(2);
+  const spinStyle = tps => ` style="animation-duration:${spinDur(tps)}s"`;
   const working = () => !!(data && data.active && !stale() && data.agents && data.agents.some(a => kind(a.status) === 'work'));
   let pingNote = '';
 
@@ -182,6 +191,9 @@
   // stale tracker (45 s without token/output progress), optimistic kill state, and iframe IPC
   // to kit's local server (127.0.0.1:7860, already whitelisted in Bionic's frame-src CSP).
   const CLEAR_KEY = 'kitClearedCardsV1';
+  // Auto-post (see autoPost): on unless the user turned it off with the panel's "Notify lead" button
+  const POST_KEY = 'kitAutoPost';
+  const autoPostOn = () => { try { return localStorage.getItem(POST_KEY) !== '0'; } catch (e) { return true; } };
   const AUTO_CLEAR_MS = 60_000;
   const STALE_CARD_MS = 45_000;
   let termAt = {}, progAt = {}, killingAt = {}, showAllRun = '';
@@ -351,13 +363,20 @@
   });
   body.addEventListener('click', e => {
     if (e.target.closest('.kit-x')) { open = false; render(); return; }
+    if (e.target.closest('.kit-autopost')) {
+      const on = !autoPostOn();
+      try { localStorage.setItem(POST_KEY, on ? '1' : '0'); } catch (err) {}
+      lastHtml = '';
+      toast(on ? 'Notify lead on: a [kit] message is posted in this chat when helpers finish or ask.' : 'Notify lead off: nothing is posted; the lead has to call agents_wait itself.', 4000);
+      return;
+    }
     if (e.target.closest('.kit-refresh')) { refresh(); return; }
     if (e.target.closest('.kit-clear')) {
       if (data && data.run && data.agents) {
         const cur = loadCleared();
         const slots = cur.run === data.run ? [...cur.slots] : [];
         data.agents.forEach((a, i) => {
-          if (kind(a.status) !== 'work' || !data.active || stale()) slots.push(i);
+          if (!pendingCard(a) || !data.active || stale()) slots.push(i);
         });
         showAllRun = '';
         saveCleared(data.run, slots);
@@ -473,6 +492,9 @@
     const cap = capNow(), grey = cap.grey && !cap.spin; // kit says no model is ready (a starting one spins instead)
     btn.classList.toggle('kit-grey', grey);
     btn.classList.toggle('kit-spin', (working() && !grey) || cap.spin);
+    // the button's logo spins with the live rate (user's idea, 2026-12-19): faster model, faster spin
+    const bimg = btn.querySelector('img');
+    if (bimg) bimg.style.animationDuration = spinDur(lastRate) + 's';
     // the question dot: only for a recent run whose results the coordinator hasn't collected yet
     const fresh = data && !data.collected && Date.now() - (data.updated || 0) < 15 * 60 * 1000;
     btn.classList.toggle('kit-ask', !!(fresh && data.agents && data.agents.some(a => kind(a.status) === 'ask')));
@@ -576,8 +598,7 @@
     const cardHidden = [];
     for (let i = 0; i < agents.length; i++) {
       const a = agents[i];
-      const k = kind(a.status);
-      const isTerm = k !== 'work' || !data.active || isStaleRun;
+      const isTerm = !pendingCard(a) || !data.active || isStaleRun;
       const key = runId + ':' + i;
       if (isTerm) {
         if (!termAt[key]) termAt[key] = (!data.active && data.updated) ? data.updated : now;
@@ -604,7 +625,8 @@
       ? agents.reduce((s, a) => s + (kind(a.status) === 'work' ? (a.tokens || 0) : 0), 0)
       : 0;
     const tokens = activeHelperTokens;
-    const state = !data ? (lead.active ? 'lead working' : 'idle') : isStaleRun ? 'not responding' : data.active ? `${totalBusy} working` : data.interrupted ? 'interrupted' : 'finished';
+    const queuedN = (data && data.active && !isStaleRun) ? agents.filter(a => kind(a.status) === 'queue').length : 0;
+    const state = !data ? (lead.active ? 'lead working' : 'idle') : isStaleRun ? 'not responding' : data.active ? `${totalBusy} working${queuedN ? `, ${queuedN} queued` : ''}` : data.interrupted ? 'interrupted' : 'finished';
     let helperTps = 0;
     for (let i = 0; i < agents.length; i++) {
       const a = agents[i];
@@ -618,9 +640,14 @@
       }
     }
     const freshGpu = gpu && (now - (gpu.updated || 0) < 10000) && (gpu.tps || 0) > 0.1 ? gpu : null;
-    const gpuTps = freshGpu ? freshGpu.tps : ((data && data.active && !isStaleRun && data.gpuTps > 0) ? data.gpuTps : 0);
-    const gpuSlots = freshGpu ? freshGpu.slots : ((data && data.gpuSlots) || '?');
-    const leadActive = lead.active || (!!freshGpu && busy === 0);
+    // Basalt (the gate): the lead's chat is invisible to Bionic's own log, so take Basalt's live rate and its running
+    // requests: more running than working helpers means the lead is writing (2026-12-19: the card said Idle at 265 tok/s)
+    const gB = gpu && (now - (gpu.updated || 0) < 10000) ? gpu : null;
+    const bTps = gB ? (gB.btps || 0) : 0;
+    const bRun = gB ? (gB.brun || 0) : 0;
+    const gpuTps = freshGpu ? freshGpu.tps : bTps > 0.1 ? bTps : ((data && data.active && !isStaleRun && data.gpuTps > 0) ? data.gpuTps : 0);
+    const gpuSlots = freshGpu ? freshGpu.slots : bRun > 0 ? bRun : ((data && data.gpuSlots) || '?');
+    const leadActive = lead.active || (!!freshGpu && busy === 0) || bRun > busy;
     const totalBusy2 = busy + (leadActive ? 1 : 0);
     const leadEst = gpuTps > 0
       ? (leadActive ? Math.max(0, gpuTps - helperTps) : 0)
@@ -653,11 +680,12 @@
     const countTip = `${tpsTip}${g && g.btps > 0 ? ` · Basalt: ${Math.round(g.btps)} tok/s` : ''}${today >= 0 ? ` · Today: ${today.toLocaleString()} tokens generated (finished requests)` : ''}`;
     // a rate that rounds to 0 is no rate: then just "N today"
     const rateOn = Math.round(rateTps) > 0;
+    lastRate = rateOn ? rateTps : 0;
     const counter = rateOn || today >= 0
       ? `<span class="kit-count" title="${esc(countTip)}">${rateOn ? `⚡ ${Math.round(rateTps)} tok/s` : ''}${rateOn && today >= 0 ? ' · ' : ''}${today >= 0 ? `<i>${fmtTok(today)} today</i>` : ''}</span>`
       : '';
     const clearBtn = visibleTermCount > 0 ? `<button class="kit-clear" title="Clear all finished/stopped/failed cards">Clear finished</button>` : '';
-    let h =`<div class="kit-head"><span class="kit-q kit-logo${cap.spin ? ' kit-spin' : !loaded ? ' kit-grey' : working() || lead.active ? ' kit-spin' : ''}"></span><b>Agents</b><span style="color:#a1a1aa">${state}</span>${counter}<button class="kit-refresh" title="Reload live agent data and refresh speeds now">Refresh</button>${clearBtn}<button class="kit-compact" title="Ask Lead${brand.match ? ' ' + brand.name : ''} to write a compact handoff so you can open a fresh 0k chat">Compact</button><button class="kit-x" title="Close">×</button></div>`;
+    let h =`<div class="kit-head"><span class="kit-q kit-logo${cap.spin ? ' kit-spin' : !loaded ? ' kit-grey' : working() || lead.active ? ' kit-spin' : ''}"></span><b>Agents</b><span style="color:#a1a1aa">${state}</span>${counter}<button class="kit-refresh" title="Reload live agent data and refresh speeds now">Refresh</button><button class="kit-autopost${autoPostOn() ? ' on' : ''}" title="When helpers finish or ask a question, post a short [kit] message in this chat so the lead collects them instead of waiting in agents_wait. Never while you are typing. Click to turn ${autoPostOn() ? 'off' : 'on'}.">Notify lead: ${autoPostOn() ? 'on' : 'off'}</button>${clearBtn}<button class="kit-compact" title="Ask Lead${brand.match ? ' ' + brand.name : ''} to write a compact handoff so you can open a fresh 0k chat">Compact</button><button class="kit-x" title="Close">×</button></div>`;
     if (pingNote) h += `<div class="kit-pingnote">${esc(pingNote)}</div>`;
     // the model line: what is loaded (with its slots and pool), else the last run's model; the effort belongs to the run
     const subParts = [];
@@ -683,7 +711,7 @@
       : '<span>idle</span>';
     const leadTask = basalt && !cap.lead ? `Coordinator in this window (not on Basalt: all ${slots > 0 ? plural(slots, 'slot') : 'slots'} go to helpers)`
       : slots > 0 ? `Coordinator in this window (shares the ${slots} GPU slot${slots === 1 ? '' : 's'} with helpers)` : 'Coordinator in this window';
-    h += `<div class="kit-card${loaded ? '' : ' kit-off'}" style="cursor:default"><div class="kit-row"><span class="kit-q kit-av${cap.spin ? ' kit-spin' : !loaded ? ' kit-grey' : leadActive ? ' kit-spin' : ''}"></span><div class="kit-who"><b>Lead (Main Chat)</b><span class="kit-task">${leadTask}</span></div>${leadPill}</div>`;
+    h += `<div class="kit-card${loaded ? '' : ' kit-off'}" style="cursor:default"><div class="kit-row"><span class="kit-q kit-av${cap.spin ? ' kit-spin' : !loaded ? ' kit-grey' : leadActive ? ' kit-spin' : ''}"${leadActive ? spinStyle(leadEst) : ''}></span><div class="kit-who"><b>Lead (Main Chat)</b><span class="kit-task">${leadTask}</span></div>${leadPill}</div>`;
     h += `<div class="kit-meta">${lead.ctxK ? `<span>ctx ${esc(lead.ctxK)}</span>` : ''}${leadSpeed}</div></div>`;
     // a card per helper slot (the Lead takes one), at most MAX_HELPERS, and never fewer than the agents of the run on disk.
     // Free slots beyond the model's (a cleared card of an older, bigger run) aren't drawn; many free slots (a 12- or
@@ -707,11 +735,14 @@
       }
       const rawK = kind(a.status);
       // P1: if backend says run is inactive or heartbeat is stale, never show a card as "Working"
-      const k = (rawK === 'work' && (!data.active || isStaleRun)) ? 'wrap' : rawK;
+      const k = ((rawK === 'work' || rawK === 'queue') && (!data.active || isStaleRun)) ? 'wrap' : rawK;
       const ticking = k === 'work' && data.active && !isStaleRun;
-      const isTerm = !ticking;
+      // queued, or waiting for the lead's answer: not working, but not over either
+      const waiting = (k === 'queue' || k === 'ask') && data.active && !isStaleRun;
+      const isTerm = !ticking && !waiting;
       const key = runId + ':' + i;
-      const pct = Math.min(100, Math.round((a.tokens || 0) / (data.ctxCap || 65536) * 100));
+      const pct = Math.min(100, Math.round((a.tokens || 0) / (a.cap || data.ctxCap || 65536) * 100));
+      const capKi = a.cap ? Math.round(a.cap / 1024) + 'k' : capK; // each helper's own cap (a queued one starts later, with its own)
       const freshHold = lastTps[i] > 0 && (now - (lastTpsAt[i] || 0) <= 8000);
       const tpsBadge = !ticking ? ''
         : a.tps > 0 ? `<span style="color:#fbbf24">${Math.round(a.tps)} tok/s</span>`
@@ -721,6 +752,7 @@
       const pillText = k !== 'wrap' ? label[k]
         : isStaleRun && rawK === 'work' ? 'Stopped · stale'
         : !data.active && rawK === 'work' ? 'Stopped'
+        : /^timed out/i.test(a.status) ? 'Timed out'
         : /round limit/i.test(a.status) ? 'Wrapped · rounds'
         : /context/i.test(a.status) ? 'Wrapped · ctx'
         : /time limit/i.test(a.status) ? 'Wrapped · time'
@@ -732,14 +764,14 @@
         ? `<span class="kit-pill s-stale" title="No token or progress change for ${staleAge}s">STALE? ${staleAge}s</span>`
         : '';
       // P2: Per-card ✕ kill button on live cards
-      const killHtml = ticking
+      const killHtml = (ticking || waiting)
         ? (killingAt[key]
           ? `<span class="kit-pill s-kill">Killing…</span>`
           : `<button class="kit-kill" data-kill="${i}" title="Kill ${name} now (marks Killed, frees KV slot)">✕</button>`)
         : '';
       h += `<div class="kit-card${isTerm ? ' kit-term' : ''}${dense && !expanded[i] ? ' kit-dense' : ''}" data-i="${i}">`;
-      h += `<div class="kit-row"><span class="kit-q kit-av${ticking ? ' kit-spin' : runLoaded ? '' : ' kit-grey'}"></span><div class="kit-who"><b>${name}</b><span class="kit-task" title="${esc(a.title)}">${esc(a.title)}</span></div>${staleBadge}<span class="kit-pill s-${k}" title="${esc(a.status)}">${pillText}</span>${killHtml}</div>`;
-      h += `<div class="kit-meta"><span>${a.rounds} rounds</span><span>ctx ${Math.round((a.tokens || 0) / 1000)}k / ${capK}</span>${ticking ? '<span class="kit-el"></span>' : `<span>${clock(a.secs)}</span>`}${tpsBadge}${a.uses && a.uses.length ? `<span style="color:#c4b5fd">+ ${esc(a.uses.join(', '))}</span>` : ''}</div>`;
+      h += `<div class="kit-row"><span class="kit-q kit-av${ticking ? ' kit-spin' : runLoaded ? '' : ' kit-grey'}"${ticking ? spinStyle(a.tps > 0 ? a.tps : lastTps[i]) : ''}></span><div class="kit-who"><b>${name}</b><span class="kit-task" title="${esc(a.title)}">${esc(a.title)}</span></div>${staleBadge}<span class="kit-pill s-${k}" title="${esc(a.status)}">${pillText}</span>${killHtml}</div>`;
+      h += `<div class="kit-meta"><span>${a.rounds} rounds</span><span>ctx ${Math.round((a.tokens || 0) / 1000)}k / ${capKi}</span>${ticking ? '<span class="kit-el"></span>' : `<span>${clock(a.secs)}</span>`}${tpsBadge}${a.uses && a.uses.length ? `<span style="color:#c4b5fd">+ ${esc(a.uses.join(', '))}</span>` : ''}</div>`;
       // P1: Only render progress bars on LIVE cards (terminal cards drop their bar so dead != alive)
       if (ticking) {
         h += `<div class="kit-bar"><div style="width:${pct}%"></div></div>`;
@@ -752,10 +784,10 @@
         const gText = `${g.branch} · ${g.dirty > 0 ? `${g.dirty} dirty` : 'clean'}${leaf ? ` · ${leaf}` : ''}`;
         h += `<div class="kit-git ${gCls}" data-copy-path="${esc(g.path || '')}" title="Click to copy worktree path: ${esc(g.path || '')}">⎇ ${esc(gText)}</div>`;
       }
-      if (ticking && a.action) h += `<div class="kit-act">› ${esc(a.action)}</div>`;
+      if ((ticking || waiting) && a.action) h += `<div class="kit-act">› ${esc(a.action)}</div>`;
       else if (k === 'fail') h += `<div class="kit-act" style="color:#f87171">${esc(a.status)}</div>`;
       // P4: Show concise report preview on collapsed terminal cards so timeouts never hide summaries
-      if (isTerm && a.report && !expanded[i] && !dense) h += `<div class="kit-preview">${esc(a.report.slice(0, 220))}</div>`;
+      if ((isTerm || k === 'ask') && a.report && !expanded[i] && !dense) h += `<div class="kit-preview">${esc(a.report.slice(0, 220))}</div>`;
       // the model's reasoning as it's written (Qwen's thinking is open text)
       if (ticking && a.think && !expanded[i] && !dense) h += `<div class="kit-think">${esc(a.think.slice(-320))}</div>`;
       if (expanded[i] && a.think) h += `<div class="kit-thinkfull">${esc(a.think)}</div>`;
@@ -834,6 +866,7 @@
       data = window.__kitAgents || null;
       syncBrand(); // no model said and no data (no run on disk, or a read error): the brand shown stays
       render();
+      try { autoPost(); } catch (e) {} // a page it can't read must not stop the polling
       // away (not in front): every 10 s, or every 2 s while agents work (coming back polls at once)
       timer = setTimeout(poll, hot() ? (open || (data && data.active) ? 1000 : 4000) : (data && data.active ? 2000 : 10000));
     };
@@ -1213,6 +1246,84 @@
       };
       setTimeout(check, 150);
     }, 120);
+  }
+
+  // Auto-post: when helpers finish or ask, tell the lead in its own chat, so it needn't sit in agents_wait (its
+  // tool text says: don't poll, kit posts a message). One message per batch (events that land within POST_BATCH_MS
+  // of each other), each event once (kept in localStorage, so a reload doesn't repeat it), only into the chat the
+  // run was first seen in, only while the lead is idle and the chat box is empty.
+  const POSTED_KEY = 'kitPostedV1', POST_BATCH_MS = 5000;
+  const loadPosted = () => {
+    try {
+      const o = JSON.parse(localStorage.getItem(POSTED_KEY) || '{}');
+      return o && typeof o.run === 'string' && o.said && typeof o.said === 'object' ? o : { run: '', chat: '', said: {} };
+    } catch (e) { return { run: '', chat: '', said: {} }; }
+  };
+  const savePosted = o => { try { localStorage.setItem(POSTED_KEY, JSON.stringify(o)); } catch (e) {} };
+  // the open chat: Bionic's own session id when the page shows one, else the route and the selected tab
+  const chatKey = () => {
+    const el = [...document.querySelectorAll('[data-bionic-session-id]')].filter(e => e.offsetParent !== null && !e.closest(NOT_BOX)).pop();
+    const id = el && el.getAttribute('data-bionic-session-id');
+    return id ? 'id:' + id : 'sig:' + sigOld();
+  };
+  // what there is to say about an agent now: 'ask', 'end', or '' while it works or waits in the queue
+  const postWord = a => { const k = kind(a.status); return k === 'ask' ? 'ask' : k === 'work' || k === 'queue' ? '' : 'end'; };
+  let postSince = 0, postLen = -1, postLenAt = 0;
+  function autoPost() {
+    if (!data || !data.run || !Array.isArray(data.agents)) return;
+    const now = Date.now();
+    const liveRun = !!data.active && !stale();
+    let rec = loadPosted();
+    if (rec.run !== data.run) {
+      // a run seen for the first time belongs to the chat that is open now. One that is already over (an old live.js
+      // when Bionic starts) has nothing left to announce.
+      rec = { run: data.run, chat: onChat ? chatKey() : '', said: {} };
+      if (!liveRun) data.agents.forEach((a, i) => { rec.said[i] = postWord(a); });
+      savePosted(rec);
+    }
+    let changed = false;
+    const due = [];
+    data.agents.forEach((a, i) => {
+      const w = postWord(a);
+      if (w === (rec.said[i] || '')) return;
+      // working again (continued, answered), or the lead already has it from agents_wait: nothing to post
+      if (!w || a.told || data.collected) { rec.said[i] = w; changed = true; return; }
+      due.push(i);
+    });
+    if (!rec.chat && onChat && liveRun) { rec.chat = chatKey(); changed = true; }
+    if (changed) savePosted(rec);
+    if (!due.length) { postSince = 0; return; }
+    if (!autoPostOn()) return;
+    if (!postSince) postSince = now;
+    // the lead's chat is quiet when its text hasn't grown for 3 s and no Stop button shows
+    const reg = document.querySelector('[data-bionic-session-transcript-region="true"]');
+    const len = reg ? (reg.textContent || '').length : 0;
+    if (len !== postLen) { postLen = len; postLenAt = now; }
+    if (now - postSince < POST_BATCH_MS) return; // let the events of the same moment gather into one message
+    if (!onChat || chatKey() !== rec.chat) return; // another chat or screen is open: wait until the run's chat is back
+    const stopBtn = document.querySelector('button[aria-label*="stop" i], button[title*="stop" i]');
+    if ((stopBtn && stopBtn.offsetParent !== null && !stopBtn.disabled) || now - postLenAt < 3000) return;
+    // Basalt: more requests running than helpers working means the lead is writing. gpu.js is read less often while
+    // the panel is closed, so ask for it and give it a few seconds; without it the page's own signs above decide.
+    const g = gpu && now - (gpu.updated || 0) < 10000 ? gpu : null;
+    if (!g && now - postSince < POST_BATCH_MS + 6000) { pollGpu(); return; }
+    const busy = liveRun ? data.agents.filter(a => kind(a.status) === 'work').length : 0;
+    if (g && (g.brun || 0) > busy) return;
+    const box = composer();
+    if (!box || boxText(box).trim()) return; // the user is typing: never over their text; try again at the next poll
+    const list = w => due.filter(i => postWord(data.agents[i]) === w).map(i => {
+      const a = data.agents[i], nm = a.name || `Agent ${i + 1}`;
+      return w === 'end' && kind(a.status) !== 'done' ? `${nm}: ${String(a.status).split(/[(:]/)[0].trim()}` : nm;
+    });
+    const ended = list("end"), asks = list("ask");
+    const parts = [];
+    if (ended.length) parts.push(`${ended.length} helper${ended.length === 1 ? '' : 's'} finished (${ended.join(', ')})`);
+    if (asks.length) parts.push(`${asks.length} ${asks.length === 1 ? 'has' : 'have'} a question (${asks.join(', ')})`);
+    const left = data.agents.filter(a => !postWord(a)).length;
+    due.forEach(i => { rec.said[i] = postWord(data.agents[i]); });
+    savePosted(rec); // before sending, so a reload in between can't post it twice
+    postSince = 0;
+    sendToChat(`[kit] ${parts.join('; ')}${left ? `; ${left} still working or queued` : ''}. Collect with agents_wait (seconds 5)${asks.length ? ', answer with agents_answer,' : ''} and continue.`);
   }
 
   // One question at a time, like a quiz: clicking an answer moves on (a multi-choice question
