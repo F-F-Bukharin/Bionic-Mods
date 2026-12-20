@@ -278,7 +278,7 @@ impl Cfg {
         let num = |k: &str, d: u64| var(k).and_then(|v| v.parse().ok()).unwrap_or(d);
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
         let base = home.join(r".lmstudio\basalt");
-        let root = var("KIT_BASALT_ROOT").map(PathBuf::from).unwrap_or_else(|| base.join(r"v0.9.0\basalt-v0.9.0-windows-x64"));
+        let root = var("KIT_BASALT_ROOT").map(PathBuf::from).unwrap_or_else(|| base.join(r"v0.10.0\basalt-v0.10.0-windows-x64"));
         let model = var("KIT_BASALT_MODEL").map(PathBuf::from).unwrap_or_else(|| base.join(r"models\Qwen4-35B-A3B-abliterated-NVFP4.basalt"));
         let inner = num("KIT_BASALT_INNER_PORT", 8081) as u16;
         // KIT_BASALT_SPEC unset or empty: no --spec (Basalt's default drafter, measured fastest at every load).

@@ -11,7 +11,7 @@
 # was running a benchmark; to use it, stop that run, then:  Copy-Item basalt-tune.next.ps1 basalt-tune.ps1 -Force
 # The lead chat is NOT on Basalt, so all slots go to helpers:  $env:KIT_BASALT_LEAD = "other"
 $base  = "C:\Users\Huntress\.lmstudio\basalt"
-$root  = "$base\v0.9.0\basalt-v0.9.0-windows-x64"
+$root  = "$base\v0.10.0\basalt-v0.10.0-windows-x64"
 $model = "$base\models\Qwen4-35B-A3B-abliterated-NVFP4.basalt"
 $want  = "75c5399dafda59944137ffc470882b0e9fb006957697ee32deadefb84ed36edf"
 $log   = "$base\autorun.log"

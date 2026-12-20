@@ -14,7 +14,7 @@ desktop-measured numbers (laptop numbers there are untested estimates).
 Expand-Archive Bionic-Laptop-Pack-*.zip $env:USERPROFILE\laptop-pack ; cd $env:USERPROFILE\laptop-pack
 .\install.ps1 -WhatIf          # the plan: what is new, what would be replaced (and backed up); writes nothing
 .\install.ps1                  # copies into %USERPROFILE%\.lmstudio\ and ...\.claude\mod-sources\ with backups
-& $env:USERPROFILE\.lmstudio\basalt\get-basalt.ps1                    # Basalt v0.9.0 from the bundled zip, SHA-256 checked
+& $env:USERPROFILE\.lmstudio\basalt\get-basalt.ps1                    # Basalt v0.10.0 from the bundled zip, SHA-256 checked
 & $env:USERPROFILE\.lmstudio\presets\apply-preset.ps1 -Preset $env:USERPROFILE\.lmstudio\presets\laptop-rtx5070ti-12gb.json -WhatIf
 ```
 
@@ -33,7 +33,7 @@ those at the end.
 | `hub\models\local\` | The 5 tuned hub entries: `mistral-5-nano-optimal`, `qwen-4-optimal`, `spark-optimal`, `nanbeige-optimal`, `gpt4chan-meme` (`model.yaml` + `manifest.json`). They point at models you download; the files are not here. | `%USERPROFILE%\.lmstudio\hub\models\local\` |
 | `bionic\.internal\user-concrete-model-default-config\` | Per-model default configs (json, small) | `%USERPROFILE%\.lmstudio\apps\bionic\.internal\user-concrete-model-default-config\` |
 | `presets\` | `desktop-rtx5080-16gb.json` (measured), `laptop-rtx5070ti-12gb.json` (untested estimate), `apply-preset.ps1` | `%USERPROFILE%\.lmstudio\presets\` |
-| `basalt\` | Desktop start/tuning scripts (`start-basalt.ps1`, `basalt-autorun.ps1`, `basalt-tune*.ps1`, `configs.txt`), **new** `get-basalt.ps1` and `start-basalt-laptop.ps1`, `dist\` = the Basalt v0.9.0 windows-x64 release zip + `release.json` + `release.json.minisig`, `model-notes\` (SHA-256 lists and the README of the laptop model pack) | `%USERPROFILE%\.lmstudio\basalt\` |
+| `basalt\` | Desktop start/tuning scripts (`start-basalt.ps1`, `basalt-autorun.ps1`, `basalt-tune*.ps1`, `configs.txt`), **new** `get-basalt.ps1` and `start-basalt-laptop.ps1`, `dist\` = the Basalt v0.10.0 windows-x64 release zip + `release.json` + `release.json.minisig`, `model-notes\` (SHA-256 lists and the README of the laptop model pack) | `%USERPROFILE%\.lmstudio\basalt\` |
 | `bionic\renderer-patch\` | The Local-tab patch for Bionic's model picker, as a verifying patcher plus the 36-byte diff. The 8.5 MB bundle is not shipped. | `%USERPROFILE%\.lmstudio\renderer-patch\` (copied, never applied by the installer) |
 | `atlas\` | The desktop's knowledge cards (architecture, data map, kit, Basalt, models, session notes) | `%USERPROFILE%\.lmstudio\atlas\` |
 | `bench\` | The benchmark harness (`basalt_bench.py` measures any running OpenAI-compatible server) and `results.jsonl`, the raw desktop results | `%USERPROFILE%\.lmstudio\bench\` |
@@ -61,8 +61,8 @@ It backs up each file first, validates the JSON, stops before writing anything i
 ## Basalt on the laptop
 
 `basalt\dist\` holds the engine release zip, so `get-basalt.ps1` needs no download (if the zip is absent it downloads
-`https://github.com/jesdga95/basalt/releases/download/v0.9.0/basalt-v0.9.0-windows-x64.zip`, then verifies size and SHA-256 against
-`release.json` either way). It unpacks to `%USERPROFILE%\.lmstudio\basalt\v0.9.0\basalt-v0.9.0-windows-x64\` and needs `uv` for the one-time
+`https://github.com/jesdga95/basalt/releases/download/v0.10.0/basalt-v0.10.0-windows-x64.zip`, then verifies size and SHA-256 against
+`release.json` either way). It unpacks to `%USERPROFILE%\.lmstudio\basalt\v0.10.0\basalt-v0.10.0-windows-x64\` and needs `uv` for the one-time
 Python package sync. Start it with `basalt\start-basalt-laptop.ps1` (reads `preset-flags.txt`, local-only on 127.0.0.1:8080, creates kit's
 switch file once loaded). The model pack is not in the zip: see `LAPTOP-TUNING.md` (27.9 GiB, `hf download raghualgt/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-Basalt`).
 

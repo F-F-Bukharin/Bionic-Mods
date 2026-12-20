@@ -79,7 +79,7 @@ Bionic's "Qwen 4 Optimal-B" entry (reference\external-api-models.json) must have
 - Check `nvidia-smi` before loading: whatever the desktop shell and browser hold on the dGPU is VRAM Basalt cannot use. Hybrid-graphics laptops often leave the
   display on the iGPU, which helps; apps with hardware acceleration on the dGPU hurt.
 - Thermals decide long runs: a 6-agent round is minutes of full GPU load; watch the clock in `nvidia-smi dmon` for throttling before blaming the settings.
-- Driver: Basalt v0.9.0 needs driver 580 or newer and CUDA 13.0.2 DLLs (`start-basalt-laptop.ps1` adds Bionic's CUDA 13 vendor folder to PATH).
+- Driver: Basalt v0.10.0 needs driver 580 or newer and CUDA 13.0.2 DLLs (`start-basalt-laptop.ps1` adds Bionic's CUDA 13 vendor folder to PATH).
 
 ## 5. Desktop-measured numbers, for reference
 

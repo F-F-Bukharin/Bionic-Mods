@@ -11,7 +11,7 @@
   "models": {
     "Qwen 4 Optimal-B": {
       "enabled": true,
-      "comments": "Basalt v0.9.0 on 127.0.0.1:8080 (start-basalt.ps1). Off switch: enabled false. Unload Bionic's local model first: both need the GPU. Keep maxContextLength = Basalt --max-context minus maxOutputTokens (262144 - 32768 = 229376): Basalt refuses prompt+max_tokens > context and Bionic compacts only at 93.75% of maxContextLength. reasoningLevels has no \"high\" on purpose: Qwen 4 has low / high / xhigh (+off) and Basalt reads medium as high; renderer\\kit-agents.js relabels Bionic's High -> Medium and Extra high -> High, so declaring both medium and high showed Medium twice.",
+      "comments": "Basalt v0.10.0 on 127.0.0.1:8080 (start-basalt.ps1). Off switch: enabled false. Unload Bionic's local model first: both need the GPU. Keep maxContextLength = Basalt --max-context minus maxOutputTokens (262144 - 32768 = 229376): Basalt refuses prompt+max_tokens > context and Bionic compacts only at 93.75% of maxContextLength. reasoningLevels has no \"high\" on purpose: Qwen 4 has low / high / xhigh (+off) and Basalt reads medium as high; renderer\\kit-agents.js relabels Bionic's High -> Medium and Extra high -> High, so declaring both medium and high showed Medium twice.",
       "apiStyle": "chatCompletions",
       "baseUrl": "http://127.0.0.1:8080/v1",
       "apiKey": null,

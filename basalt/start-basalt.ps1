@@ -1,4 +1,4 @@
-# Starts Basalt v0.9.0 with SC117's abliterated Qwen4-35B-A3B NVFP4 pack, local only (127.0.0.1:8080).
+# Starts Basalt v0.10.0 (was v0.9.0 until 2026-12-20; rollback: set $root back to v0.9.0 and clear KIT_BASALT_ROOT) with SC117's abliterated Qwen4-35B-A3B NVFP4 pack, local only (127.0.0.1:8080).
 # Run it yourself from PowerShell:  & "C:\Users\Huntress\.lmstudio\basalt\start-basalt.ps1"
 # Extra flags pass through, e.g. no drafter:  & "...\start-basalt.ps1" --spec 0
 # Slots (--max-running), default 5:       $env:KIT_BASALT_SLOTS = 16
@@ -16,7 +16,7 @@
 # If kit's gate (kit --basalt) answers on its port (KIT_BASALT_PORT, default 8080), this script only asks the gate to
 # start its Basalt (POST /gate/start) and exits: no second basalt.exe, and the gate's switch file is left alone.
 $base   = "C:\Users\Huntress\.lmstudio\basalt"
-$root   = "$base\v0.9.0\basalt-v0.9.0-windows-x64"
+$root   = "$base\v0.10.0\basalt-v0.10.0-windows-x64"
 $model  = "$base\models\Qwen4-35B-A3B-abliterated-NVFP4.basalt"
 $switch = "$base\kit-use-basalt.txt"
 # -Port is taken out of the arguments by hand: a param() block would bind a pass-through value such as the 0 of

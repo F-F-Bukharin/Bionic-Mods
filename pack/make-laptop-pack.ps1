@@ -244,17 +244,17 @@ foreach ($f in (Get-ChildItem -LiteralPath $bs -File -Force | Where-Object { $_.
 Add-File (Join-Path $bs 'dist\release.json') 'basalt\dist\release.json' 'release.json'
 Add-File (Join-Path $bs 'dist\release.json.minisig') 'basalt\dist\release.json.minisig' 'release.json.minisig'
 $relJsonPath = Join-Path $bs 'dist\release.json'
-$bzip = Join-Path $bs 'dist\basalt-v0.9.0-windows-x64.zip'
+$bzip = Join-Path $bs 'dist\basalt-v0.10.0-windows-x64.zip'
 if ((Test-Path -LiteralPath $relJsonPath) -and (Test-Path -LiteralPath $bzip)) {
   $rel = Get-Content -LiteralPath $relJsonPath -Raw | ConvertFrom-Json
-  $asset = $rel.assets | Where-Object { $_.name -eq 'basalt-v0.9.0-windows-x64.zip' } | Select-Object -First 1
+  $asset = $rel.assets | Where-Object { $_.name -eq 'basalt-v0.10.0-windows-x64.zip' } | Select-Object -First 1
   $got = (Get-FileHash -LiteralPath $bzip -Algorithm SHA256).Hash.ToLowerInvariant()
   if ($got -ne ([string]$asset.sha256).ToLowerInvariant()) { throw "basalt zip SHA-256 $got does not match release.json $($asset.sha256): not shipping it" }
   if ((Get-Item -LiteralPath $bzip).Length -ne [long]$asset.size) { throw 'basalt zip size does not match release.json' }
   Say "    basalt zip verified against release.json ($got)"
-  $dst = Join-Path $stage 'basalt\dist\basalt-v0.9.0-windows-x64.zip'
+  $dst = Join-Path $stage 'basalt\dist\basalt-v0.10.0-windows-x64.zip'
   Copy-Item -LiteralPath $bzip -Destination $dst -Force
-  $included.Add('basalt\dist\basalt-v0.9.0-windows-x64.zip')
+  $included.Add('basalt\dist\basalt-v0.10.0-windows-x64.zip')
 } else { $missing.Add($bzip) }
 Add-File (Join-Path $bs 'models\SHA256SUMS.txt') 'basalt\model-notes\desktop-nvfp4-SHA256SUMS.txt' 'SHA256SUMS.txt'
 Add-File (Join-Path $bs 'models\laptop\README.md') 'basalt\model-notes\laptop-iq3xxs-README.md' 'README.md'
@@ -366,7 +366,7 @@ foreach ($f in $allStaged) {
   $rel = $f.FullName.Substring($stageFull.Length).TrimStart('\')
   $why = Get-ExclusionReason $rel $f.Length
   if ($why) { throw "staged file breaks an exclusion rule: $rel ($why)" }
-  if ($f.Length -gt 5MB -and $rel -ne 'basalt\dist\basalt-v0.9.0-windows-x64.zip') { throw "unexpected large file in the pack: $rel ($($f.Length) bytes)" }
+  if ($f.Length -gt 5MB -and $rel -ne 'basalt\dist\basalt-v0.10.0-windows-x64.zip') { throw "unexpected large file in the pack: $rel ($($f.Length) bytes)" }
 }
 
 # ---- security scan

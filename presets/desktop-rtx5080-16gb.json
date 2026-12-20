@@ -196,7 +196,7 @@
                                      }
                },
     "basalt":  {
-                   "engine_release":  "v0.9.0 (windows-x64, CUDA 13.0.2, min driver 580)",
+                   "engine_release":  "v0.10.0 (windows-x64, CUDA 13.0.2, min driver 580)",
                    "model_pack":  "Qwen4-35B-A3B-abliterated-NVFP4.basalt (34.4 GB, SC117 abliterated; SHA-256 in basalt\\models\\SHA256SUMS.txt)",
                    "serve_flags":  "--max-context 262144 --max-running 20 --kv nvfp4 --ple-io ram",
                    "sampling_flags":  "--temperature 1 --top-k 20 --top-p 0.95 --min-p 0.01 --presence-penalty 0 --repetition-penalty 1",

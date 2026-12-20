@@ -22,8 +22,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $base   = Join-Path $env:USERPROFILE '.lmstudio\basalt'
-$root   = Get-ChildItem -LiteralPath (Join-Path $base 'v0.9.0') -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'bin\basalt.exe') } | Select-Object -First 1
-if (-not $root) { Write-Host 'Basalt v0.9.0 is not unpacked. Run basalt\get-basalt.ps1 first.' -ForegroundColor Red; exit 1 }
+$root   = Get-ChildItem -LiteralPath (Join-Path $base 'v0.10.0') -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'bin\basalt.exe') } | Select-Object -First 1
+if (-not $root) { Write-Host 'Basalt v0.10.0 is not unpacked. Run basalt\get-basalt.ps1 first.' -ForegroundColor Red; exit 1 }
 $root = $root.FullName
 if (-not $Model) { $Model = Join-Path $base 'models\laptop\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated.basalt' }
 if (-not (Test-Path -LiteralPath $Model)) {

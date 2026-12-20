@@ -28,6 +28,7 @@ On a bigger machine the same models run with more headroom. These settings are t
 | Model | Engine | Best combined tok/s |
 |---|---|---|
 | Qwen 4 Optimal-B | Basalt v0.9.0, NVFP4 KV | 1163 at 20 slots (5-slot swarm median 306) |
+| Qwen 4 Optimal-B | Basalt v0.10.0 (2026-12-20), 5 slots | single request 414 tok/s (0.9.0: 349, +18%); 2-5 requests together unchanged (~450-680) |
 | Spark Optimal | llama.cpp cuda13 | 644 at 4 slots, 256k |
 | Muse Glimmer Optimal | llama.cpp cuda12, dflash drafter 3 | 189 at 4 agents, 384k |
 | Mistral 5 Nano Optimal | llama.cpp cuda12, RAM-loaded `-cmoe` | ~90 at 3 agents, 256k |
